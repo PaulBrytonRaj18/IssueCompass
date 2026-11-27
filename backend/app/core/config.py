@@ -30,6 +30,9 @@ class Settings(BaseSettings):
     # Metrics
     METRICS_API_KEY: str = ""
 
+    # Admins: comma-separated GitHub usernames allowed to trigger indexing
+    ADMIN_GITHUB_USERNAMES: str = ""
+
     # Cookie
     COOKIE_SECURE: bool = False
 
@@ -89,6 +92,10 @@ class Settings(BaseSettings):
     # Matching
     MATCH_SCORE_THRESHOLD: float = 0.3
     MAX_MATCHES_PER_USER: int = 50
+
+    @property
+    def admin_usernames(self) -> set[str]:
+        return {u.strip().lower() for u in self.ADMIN_GITHUB_USERNAMES.split(",") if u.strip()}
 
     model_config = SettingsConfigDict(env_file=_find_env_file(), extra="ignore")
 

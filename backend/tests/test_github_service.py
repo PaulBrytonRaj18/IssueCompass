@@ -123,9 +123,10 @@ class TestFetchLiveIssuesForUser:
         assert ids.count(9999) == 1
 
     async def test_low_rate_limit_skips_fetch(self, monkeypatch):
+        # 1 search request left, but a python fingerprint needs 2 queries.
         monkeypatch.setattr(
             "app.services.github_service._gh_rate_remaining",
-            20,
+            {"search": 1, "core": 5000},
         )
         search_mock = []
 
@@ -142,3 +143,49 @@ class TestFetchLiveIssuesForUser:
         result = await fetch_live_issues_for_user(skill_json)
         assert result == []
         assert len(search_mock) == 0
+
+
+class TestRateLimitBuckets:
+    async def test_normal_search_budget_does_not_skip_live_fetch(self, monkeypatch):
+        """Authenticated search allows 30/min; 25 left must not disable live results."""
+        monkeypatch.setattr(
+            "app.services.github_service._gh_rate_remaining", {"search": 25, "core": 4000}
+        )
+        calls = []
+
+        async def fake_search(q, per_page=15, page=1):
+            calls.append(q)
+            return {"items": []}
+
+        monkeypatch.setattr("app.services.github_service.search_issues_free_text", fake_search)
+        await fetch_live_issues_for_user({"languages": {"python": 1.0}, "topics": []})
+        assert len(calls) == 2
+
+    async def test_buckets_tracked_separately(self, monkeypatch):
+        from app.services import github_service
+
+        monkeypatch.setattr(github_service, "_gh_rate_remaining", {})
+        monkeypatch.setattr(github_service, "_gh_rate_limit", {})
+        search_resp = MagicMock(
+            status_code=200,
+            headers={
+                "X-RateLimit-Remaining": "28",
+                "X-RateLimit-Limit": "30",
+                "X-RateLimit-Resource": "search",
+            },
+        )
+        core_resp = MagicMock(
+            status_code=200,
+            headers={
+                "X-RateLimit-Remaining": "4990",
+                "X-RateLimit-Limit": "5000",
+                "X-RateLimit-Resource": "core",
+            },
+        )
+        client = MagicMock()
+        client.request = AsyncMock(side_effect=[search_resp, core_resp])
+        monkeypatch.setattr(github_service, "_get_client", lambda: client)
+        await github_service._gh_request("GET", "https://api.github.com/search/issues")
+        await github_service._gh_request("GET", "https://api.github.com/users/x")
+        assert github_service.rate_remaining("search") == 28
+        assert github_service.rate_remaining("core") == 4990

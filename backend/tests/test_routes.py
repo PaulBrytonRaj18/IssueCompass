@@ -101,58 +101,73 @@ class TestHealthEndpoints:
 
 
 class TestAuthEndpoints:
-    def test_github_callback_returns_token(self, client):
-        payload = {
-            "github_id": 12345,
-            "github_username": "testuser",
-            "github_avatar_url": "https://avatars.githubusercontent.com/u/12345",
-            "github_name": "Test User",
-            "github_bio": "A test user",
-            "email": "test@example.com",
-            "public_repos": 10,
-            "followers": 5,
-        }
-        resp = client.post("/api/v1/auth/github/callback", json=payload)
+    GITHUB_PROFILE = {
+        "id": 12345,
+        "login": "testuser",
+        "avatar_url": "https://avatars.githubusercontent.com/u/12345",
+        "name": "Test User",
+        "bio": "A test user",
+        "email": "test@example.com",
+        "public_repos": 10,
+        "followers": 5,
+    }
+
+    @patch("app.routes.auth.github_service.verify_oauth_token", new_callable=AsyncMock)
+    def test_github_callback_returns_token(self, mock_verify, client):
+        mock_verify.return_value = self.GITHUB_PROFILE
+        resp = client.post(
+            "/api/v1/auth/github/callback", json={"github_access_token": "gho_valid"}
+        )
         assert resp.status_code == 200, resp.text
         data = resp.json()
         assert "access_token" in data
         assert data["token_type"] == "bearer"
+        mock_verify.assert_awaited_once_with("gho_valid")
 
-    def test_github_callback_sets_cookie(self, client):
+    @patch("app.routes.auth.github_service.verify_oauth_token", new_callable=AsyncMock)
+    def test_github_callback_sets_cookie(self, mock_verify, client):
         """HttpOnly cookie should be set on successful auth."""
-        payload = {
-            "github_id": 12345,
-            "github_username": "testuser",
-        }
-        resp = client.post("/api/v1/auth/github/callback", json=payload)
+        mock_verify.return_value = self.GITHUB_PROFILE
+        resp = client.post(
+            "/api/v1/auth/github/callback", json={"github_access_token": "gho_valid"}
+        )
         assert resp.status_code == 200
         set_cookie = resp.headers.get("set-cookie", "")
         assert "ic_token=" in set_cookie
         assert "HttpOnly" in set_cookie
         assert "SameSite=" in set_cookie
 
-    def test_github_callback_with_state(self, client):
-        """Auth should work with valid X-Auth-State header."""
-        state_resp = client.get("/api/v1/auth/state")
-        state = state_resp.json()["state"]
-        payload = {
-            "github_id": 99999,
-            "github_username": "newuser",
-        }
+    def test_github_callback_rejects_client_supplied_identity(self, client):
+        """A body claiming a GitHub id, with no token, must not log anyone in."""
         resp = client.post(
             "/api/v1/auth/github/callback",
-            json=payload,
-            headers={"X-Auth-State": state},
+            json={"github_id": 12345, "github_username": "testuser"},
         )
-        assert resp.status_code == 200, resp.text
-        assert "access_token" in resp.json()
+        assert resp.status_code == 422
+        assert "set-cookie" not in resp.headers
+        assert "token_type" not in resp.text
 
-    def test_auth_state_endpoint(self, client):
-        resp = client.get("/api/v1/auth/state")
-        assert resp.status_code == 200
-        data = resp.json()
-        assert "state" in data
-        assert len(data["state"]) > 10
+    @patch("app.routes.auth.github_service.verify_oauth_token", new_callable=AsyncMock)
+    def test_github_callback_rejects_invalid_token(self, mock_verify, client):
+        from app.services.github_service import InvalidGitHubTokenError
+
+        mock_verify.side_effect = InvalidGitHubTokenError("bad")
+        resp = client.post(
+            "/api/v1/auth/github/callback", json={"github_access_token": "gho_forged"}
+        )
+        assert resp.status_code == 401
+        assert "access_token" not in resp.json()
+
+    @patch("app.routes.auth.github_service.verify_oauth_token", new_callable=AsyncMock)
+    def test_github_callback_github_outage_returns_502(self, mock_verify, client):
+        mock_verify.side_effect = RuntimeError("connection reset")
+        resp = client.post(
+            "/api/v1/auth/github/callback", json={"github_access_token": "gho_valid"}
+        )
+        assert resp.status_code == 502
+
+    def test_auth_state_endpoint_removed(self, client):
+        assert client.get("/api/v1/auth/state").status_code == 404
 
     def test_get_me_without_token_returns_401(self, client):
         resp = client.get("/api/v1/auth/me")
@@ -281,6 +296,14 @@ class TestGitHubEndpoints:
         )
         assert resp.status_code == 200, resp.text
 
+    def test_analyze_other_users_profile_forbidden(self, client):
+        token = create_access_token({"sub": "1"})
+        resp = client.post(
+            "/api/v1/github/analyze/someoneelse",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert resp.status_code == 403
+
     def test_get_fingerprint_without_token_returns_401(self, client):
         resp = client.get("/api/v1/github/fingerprint")
         assert resp.status_code == 401
@@ -348,13 +371,42 @@ class TestSmartSearchEndpoint:
 
 
 class TestIndexEndpoint:
-    def test_index_triggers_background(self, client):
+    def test_index_forbidden_for_non_admin(self, client):
         token = create_access_token({"sub": "1"})
         resp = client.post(
             "/api/v1/issues/index",
             headers={"Authorization": f"Bearer {token}"},
         )
-        assert resp.status_code == 200, resp.text
+        assert resp.status_code == 403
+
+    @patch("app.routes.issues.queue.enqueue", new_callable=AsyncMock)
+    def test_index_enqueues_job_for_admin(self, mock_enqueue, client):
+        from app.core.config import get_settings
+
+        mock_enqueue.return_value = "job-123"
+        settings = get_settings()
+        with patch.object(settings, "ADMIN_GITHUB_USERNAMES", "TestUser"):
+            token = create_access_token({"sub": "1"})
+            resp = client.post(
+                "/api/v1/issues/index?languages=go,Rust&languages=python",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        assert resp.status_code == 202, resp.text
         data = resp.json()
-        assert "message" in data
-        assert "languages" in data
+        assert data["job_id"] == "job-123"
+        assert data["languages"] == ["go", "python", "rust"]
+        mock_enqueue.assert_awaited_once_with("full_index", ["go", "python", "rust"])
+
+    @patch("app.routes.issues.queue.enqueue", new_callable=AsyncMock)
+    def test_index_returns_503_when_queue_down(self, mock_enqueue, client):
+        from app.core.config import get_settings
+        from app.core.queue import QueueUnavailableError
+
+        mock_enqueue.side_effect = QueueUnavailableError("down")
+        with patch.object(get_settings(), "ADMIN_GITHUB_USERNAMES", "testuser"):
+            token = create_access_token({"sub": "1"})
+            resp = client.post(
+                "/api/v1/issues/index",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        assert resp.status_code == 503

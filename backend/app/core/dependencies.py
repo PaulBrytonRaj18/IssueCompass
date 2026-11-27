@@ -64,3 +64,13 @@ async def get_optional_current_user(
         return None
     result = await db.execute(select(User).where(User.id == user_id))
     return result.scalar_one_or_none()
+
+
+async def get_admin_user(current_user: User = Depends(get_current_user)) -> User:
+    """Signed-in user listed in ADMIN_GITHUB_USERNAMES, else 403."""
+    if (current_user.github_username or "").lower() not in settings.admin_usernames:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only administrators can trigger indexing.",
+        )
+    return current_user

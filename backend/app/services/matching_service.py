@@ -12,6 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.cache import cache_get, cache_set
+from app.core.utils import parse_dt
 from app.models.models import Issue, Repository, User
 from app.services.scoring_service import (
     SCORE_WEIGHTS,
@@ -32,6 +33,7 @@ LIVE_MATCH_CACHE_TTL = 180  # 3 minutes
 
 # Minimum composite score for a live issue to be persisted to PostgreSQL
 PERSIST_SCORE_THRESHOLD = 0.65
+
 
 def cosine_similarity(vec_a: List[float], vec_b: List[float]) -> float:
     a = np.array(vec_a, dtype=np.float32)
@@ -60,15 +62,70 @@ def find_matching_skills(
     return list(matching)[:5]
 
 
-def _fingerprint_cache_key(skill_json: dict) -> str:
+def _fingerprint_cache_key(
+    skill_json: dict, user_id: int | None = None, filters: dict | None = None
+) -> str:
     """
-    Deterministic Redis key for a user's live match results.
-    Keyed on a hash of skill_json so two users with identical fingerprints
-    share the same cached results (saves GitHub API quota).
+    Deterministic Redis key for a user's ranked match list.
+
+    Includes the user id (DB ranking uses the user's own vector), the
+    request filters (a filtered request must never get an unfiltered list),
+    and a hash of the fingerprint (re-analysis changes the key, so stale
+    matches are never served after a profile update).
     """
-    canonical = json.dumps(skill_json, sort_keys=True, separators=(",", ":"))
+    canonical = json.dumps(
+        {"skills": skill_json, "filters": filters or {}},
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
     digest = hashlib.md5(canonical.encode()).hexdigest()[:16]
-    return f"live_matches:{digest}"
+    return f"live_matches:{user_id if user_id is not None else 'anon'}:{digest}"
+
+
+# Keeps references to fire-and-forget tasks so they are not garbage-collected
+# before they finish (asyncio holds only weak references to running tasks).
+_background_tasks: set[asyncio.Task] = set()
+
+
+def _spawn_background(coro) -> None:
+    task = asyncio.create_task(coro)
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+
+
+def _live_search_plan(filters: dict) -> tuple[bool, list[str] | None]:
+    """Decide whether live GitHub results can honour ``filters``.
+
+    Returns (include_live, labels_to_search). Live issues have no complexity
+    score yet, so intermediate/advanced difficulty filters exclude them;
+    beginner maps to "good first issue".
+    """
+    difficulty = filters.get("difficulty")
+    if difficulty in ("intermediate", "advanced"):
+        return False, None
+    labels: list[str] = []
+    if filters.get("is_good_first_issue") or difficulty == "beginner":
+        labels.append("good first issue")
+    if filters.get("is_help_wanted"):
+        labels.append("help wanted")
+    return True, labels or None
+
+
+def _live_match_passes_filters(match: dict, filters: dict) -> bool:
+    issue = match["issue"]
+    if filters.get("is_good_first_issue") and not issue.get("is_good_first_issue"):
+        return False
+    if filters.get("is_help_wanted") and not issue.get("is_help_wanted"):
+        return False
+    if filters.get("difficulty") == "beginner" and not issue.get("is_good_first_issue"):
+        return False
+    language = filters.get("language")
+    if language:
+        repo_lang = (match["repository"].get("primary_language") or "").lower()
+        if repo_lang != language.lower():
+            return False
+    return True
 
 
 def _convert_raw_issue_to_match_dict(
@@ -100,15 +157,17 @@ def _convert_raw_issue_to_match_dict(
             "complexity_score": 0.5,
             "comments": raw_issue.get("comments", 0),
             "created_at": raw_issue.get("created_at"),
+            "updated_at": raw_issue.get("updated_at"),
         },
         "repository": {
             "id": None,
             "full_name": raw_repo.get("full_name", ""),
             "name": raw_repo.get("name", ""),
             "description": raw_repo.get("description"),
-            "owner_login": (raw_repo.get("full_name") or "").split("/")[0]
-            if raw_repo.get("full_name")
-            else "",
+            "owner_login": (raw_repo.get("owner") or {}).get("login")
+            or (
+                (raw_repo.get("full_name") or "").split("/")[0] if raw_repo.get("full_name") else ""
+            ),
             "html_url": raw_repo.get("html_url", ""),
             "stars": raw_repo.get("stargazers_count") or raw_repo.get("stars", 0),
             "primary_language": raw_repo.get("language", ""),
@@ -175,8 +234,10 @@ async def _persist_high_score_issues(
                 result = await db.execute(select(Issue).where(Issue.github_id == github_id))
                 existing = result.scalar_one_or_none()
                 if existing:
-                    existing.updated_at = match.get("updated_at")
-                    existing.comments = match.get("comments", existing.comments)
+                    updated_at = parse_dt(match["issue"].get("updated_at"))
+                    if updated_at is not None:
+                        existing.updated_at = updated_at
+                    existing.comments = match["issue"].get("comments", existing.comments)
                     continue
 
                 repo_result = await db.execute(
@@ -217,6 +278,8 @@ async def _persist_high_score_issues(
                     is_good_first_issue=match["issue"]["is_good_first_issue"],
                     is_help_wanted=match["issue"]["is_help_wanted"],
                     comments=match["issue"]["comments"],
+                    created_at=parse_dt(match["issue"].get("created_at")),
+                    updated_at=parse_dt(match["issue"].get("updated_at")),
                     skill_vector=vector,
                     complexity_score=0.5,
                     required_skills={},
@@ -363,12 +426,18 @@ async def _get_db_matched_issues(
 async def _get_live_matched_issues(
     skill_json: dict,
     github_service_instance,
+    filters: dict | None = None,
 ) -> list[dict]:
     """
     Fetch live issues from GitHub and score them with the proxy scorer.
     Returns a list of match dicts in the same shape as _get_db_matched_issues.
     """
+    filters = filters or {}
     if not skill_json or github_service_instance is None:
+        return []
+
+    include_live, labels = _live_search_plan(filters)
+    if not include_live:
         return []
 
     try:
@@ -376,6 +445,8 @@ async def _get_live_matched_issues(
             skill_json=skill_json,
             per_language_limit=15,
             max_queries=8,
+            language=filters.get("language"),
+            labels=labels,
         )
     except Exception as exc:
         logger.warning("Live GitHub fetch failed: %s", exc)
@@ -388,7 +459,8 @@ async def _get_live_matched_issues(
         if proxy_score < 0.10:
             continue
         match_dict = _convert_raw_issue_to_match_dict(raw_issue, raw_repo, skill_json, proxy_score)
-        matches.append(match_dict)
+        if _live_match_passes_filters(match_dict, filters):
+            matches.append(match_dict)
 
     return matches
 
@@ -416,7 +488,7 @@ async def get_matched_issues(
     skill_json = user.skill_json or {}
 
     # ── Try Redis cache first ────────────────────────────────────────────────
-    cache_key = _fingerprint_cache_key(skill_json)
+    cache_key = _fingerprint_cache_key(skill_json, user_id=user.id, filters=filters)
     if cache:
         try:
             cached = await cache_get(cache_key)
@@ -436,6 +508,7 @@ async def get_matched_issues(
         _get_live_matched_issues(
             skill_json=skill_json,
             github_service_instance=github_service_instance,
+            filters=filters,
         )
     )
 
@@ -478,7 +551,7 @@ async def get_matched_issues(
 
     # ── Fire-and-forget persistence for high-score live issues ───────────────
     if unique_live:
-        asyncio.create_task(_persist_high_score_issues(unique_live))
+        _spawn_background(_persist_high_score_issues(unique_live))
 
     # ── Cache the full ranked list ───────────────────────────────────────────
     if cache and all_matches:

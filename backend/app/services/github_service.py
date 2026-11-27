@@ -28,10 +28,88 @@ HEADERS = {
 
 # Shared HTTPX client for connection reuse
 _shared_client: Optional[httpx.AsyncClient] = None
-_gh_rate_remaining: int = 5000  # start optimistic
+# Remaining requests per GitHub rate-limit bucket ("core", "search", ...).
+# GitHub reports each bucket separately (X-RateLimit-Resource); authenticated
+# search allows only 30 requests/minute, so one shared counter would mix them up.
+_gh_rate_remaining: Dict[str, int] = {}
+_gh_rate_limit: Dict[str, int] = {}
+
+
+def _bucket_for(url: str) -> str:
+    return "search" if "/search/" in url else "core"
+
+
+def rate_remaining(bucket: str) -> Optional[int]:
+    """Last known remaining requests for a bucket, or None if not seen yet."""
+    return _gh_rate_remaining.get(bucket)
+
 
 # Limit concurrent live-fetch queries per request to avoid rate-limit burst
 _LIVE_FETCH_SEMAPHORE = asyncio.Semaphore(4)
+
+_REPO_API_PREFIX = "/repos/"
+
+
+class GitHubAPIError(Exception):
+    """GitHub answered with an unexpected status.
+
+    Raised instead of returning an empty result so that failures are visible
+    in logs and job results, and so an error is never cached as "no data".
+    """
+
+    def __init__(self, status_code: int, message: str, url: str = ""):
+        super().__init__(f"GitHub API {status_code} on {url}: {message}")
+        self.status_code = status_code
+        self.message = message
+        self.url = url
+
+
+class InvalidGitHubTokenError(Exception):
+    """The OAuth access token presented at login was rejected by GitHub."""
+
+
+def _raise_for_status(resp: httpx.Response, url: str) -> None:
+    if resp.status_code == 200:
+        return
+    try:
+        message = resp.json().get("message", "")
+    except Exception:
+        message = resp.text[:200]
+    raise GitHubAPIError(resp.status_code, message, url)
+
+
+def _with_is_issue(query: str) -> str:
+    """GitHub's issue search rejects queries without is:issue / is:pull-request (HTTP 422)."""
+    if "is:issue" in query or "is:pr" in query or "is:pull-request" in query:
+        return query
+    return f"{query} is:issue"
+
+
+def repo_full_name_from_url(repository_url: str) -> str:
+    """'https://api.github.com/repos/owner/name' -> 'owner/name' ('' if unparseable)."""
+    if not repository_url or _REPO_API_PREFIX not in repository_url:
+        return ""
+    full_name = repository_url.split(_REPO_API_PREFIX, 1)[1].strip("/")
+    return full_name if full_name.count("/") == 1 else ""
+
+
+def repo_stub_from_issue(issue: Dict[str, Any], language: Optional[str] = None) -> Dict[str, Any]:
+    """Minimal repository dict for a search-API issue.
+
+    The issue search API returns ``repository_url`` but no ``repository`` object,
+    so name, owner and URL are derived from that URL. Stars, forks and topics
+    are not available without a further request.
+    """
+    repo = dict(issue.get("repository") or {})
+    full_name = repo.get("full_name") or repo_full_name_from_url(issue.get("repository_url", ""))
+    if full_name:
+        repo.setdefault("full_name", full_name)
+        repo.setdefault("name", full_name.split("/")[1])
+        repo.setdefault("owner", {"login": full_name.split("/")[0]})
+        repo.setdefault("html_url", f"https://github.com/{full_name}")
+    if language and not repo.get("language"):
+        repo["language"] = language
+    return repo
 
 
 def _get_client() -> httpx.AsyncClient:
@@ -53,10 +131,13 @@ async def close_client() -> None:
 
 async def _gh_request(method: str, url: str, **kwargs) -> httpx.Response:
     """Make a GitHub API request with rate-limit awareness and connection reuse."""
-    global _gh_rate_remaining
-    if _gh_rate_remaining < 10:
+    bucket = _bucket_for(url)
+    remaining_before = _gh_rate_remaining.get(bucket)
+    if remaining_before is not None and remaining_before < 2:
         logger.warning(
-            "GitHub rate limit critically low (%d remaining). Throttling.", _gh_rate_remaining
+            "GitHub %s rate limit nearly exhausted (%d remaining). Throttling.",
+            bucket,
+            remaining_before,
         )
         await asyncio.sleep(1)
 
@@ -65,9 +146,14 @@ async def _gh_request(method: str, url: str, **kwargs) -> httpx.Response:
 
     remaining = resp.headers.get("X-RateLimit-Remaining")
     if remaining is not None:
-        _gh_rate_remaining = int(remaining)
-        if _gh_rate_remaining < 100:
-            logger.warning("GitHub rate limit low: %d remaining", _gh_rate_remaining)
+        bucket = resp.headers.get("X-RateLimit-Resource", bucket)
+        _gh_rate_remaining[bucket] = int(remaining)
+        limit = resp.headers.get("X-RateLimit-Limit")
+        if limit is not None:
+            _gh_rate_limit[bucket] = int(limit)
+        cap = _gh_rate_limit.get(bucket, 0)
+        if cap and int(remaining) < cap * 0.1:
+            logger.warning("GitHub %s rate limit low: %s of %d remaining", bucket, remaining, cap)
 
     if resp.status_code in (401, 403):
         logger.error(
@@ -106,10 +192,12 @@ async def fetch_user(username: str) -> Optional[Dict[str, Any]]:
     key = _cache_key("user", username.lower())
 
     async def _fetch():
-        resp = await _gh_request("GET", f"{settings.GITHUB_API_BASE}/users/{username}")
-        if resp.status_code == 200:
-            return resp.json()
-        return None
+        url = f"{settings.GITHUB_API_BASE}/users/{username}"
+        resp = await _gh_request("GET", url)
+        if resp.status_code == 404:
+            return None
+        _raise_for_status(resp, url)
+        return resp.json()
 
     return await _cached_fetch(key, TTL_USER, _fetch)
 
@@ -132,8 +220,9 @@ async def fetch_user_repos(username: str, per_page: int = 100) -> List[Dict[str,
                     "type": "owner",
                 },
             )
-            if resp.status_code != 200:
+            if resp.status_code == 404:
                 break
+            _raise_for_status(resp, f"/users/{username}/repos")
             data = resp.json()
             if not data:
                 break
@@ -155,9 +244,10 @@ async def fetch_repo_languages(full_name: str) -> Dict[str, int]:
             "GET",
             f"{settings.GITHUB_API_BASE}/repos/{full_name}/languages",
         )
-        if resp.status_code == 200:
-            return resp.json()
-        return {}
+        if resp.status_code == 404:
+            return {}
+        _raise_for_status(resp, f"/repos/{full_name}/languages")
+        return resp.json()
 
     return await _cached_fetch(key, TTL_REPO_LANGUAGES, _fetch)
 
@@ -182,9 +272,10 @@ async def fetch_issues_for_repo(
                 "sort": "updated",
             },
         )
-        if resp.status_code == 200:
-            return [i for i in resp.json() if "pull_request" not in i]
-        return []
+        if resp.status_code == 404:
+            return []
+        _raise_for_status(resp, f"/repos/{full_name}/issues")
+        return [i for i in resp.json() if "pull_request" not in i]
 
     return await _cached_fetch(key, TTL_REPO_ISSUES, _fetch)
 
@@ -202,7 +293,7 @@ async def search_issues_global(
     )
 
     async def _fetch():
-        query = f'label:"{label}" state:open'
+        query = f'label:"{label}" state:open is:issue'
         if language:
             query += f" language:{language}"
 
@@ -217,9 +308,8 @@ async def search_issues_global(
                 "page": page,
             },
         )
-        if resp.status_code == 200:
-            return resp.json()
-        return {"items": [], "total_count": 0}
+        _raise_for_status(resp, "/search/issues")
+        return resp.json()
 
     return await _cached_fetch(key, TTL_SEARCH_GLOBAL, _fetch)
 
@@ -239,7 +329,7 @@ async def search_issues_free_text(
     )
 
     async def _fetch():
-        q = f"{query} state:open"
+        q = _with_is_issue(f"{query} state:open")
         if language:
             q += f" language:{language}"
 
@@ -254,9 +344,8 @@ async def search_issues_free_text(
                 "page": page,
             },
         )
-        if resp.status_code == 200:
-            return resp.json()
-        return {"items": [], "total_count": 0}
+        _raise_for_status(resp, "/search/issues")
+        return resp.json()
 
     return await _cached_fetch(key, TTL_SEARCH_TEXT, _fetch)
 
@@ -284,9 +373,8 @@ async def search_trending_repos(
                 "per_page": per_page,
             },
         )
-        if resp.status_code == 200:
-            return resp.json().get("items", [])
-        return []
+        _raise_for_status(resp, "/search/repositories")
+        return resp.json().get("items", [])
 
     return await _cached_fetch(key, TTL_TRENDING_REPOS, _fetch)
 
@@ -295,66 +383,81 @@ async def fetch_live_issues_for_user(
     skill_json: dict,
     per_language_limit: int = 15,
     max_queries: int = 8,
+    language: Optional[str] = None,
+    labels: Optional[List[str]] = None,
 ) -> list[dict]:
     """
     Fetch live open issues from GitHub Search that match this user's skill
     fingerprint. Fires parallel queries (bounded by _LIVE_FETCH_SEMAPHORE)
     and returns a deduplicated flat list of raw GitHub issue dicts.
 
+    ``language`` restricts every query to one language (the request's
+    language filter). ``labels`` restricts which labels are searched; it
+    defaults to both "good first issue" and "help wanted".
+
     Each returned dict is the raw GitHub Search API issue object with an
-    extra key ``_repo`` containing the repository sub-object for scoring.
+    extra key ``_repo``: a repository dict derived from ``repository_url``
+    (the search API does not embed one), with ``language`` set to the
+    language the query searched for.
     """
     if not skill_json:
         return []
 
-    # ── Rate-limit budget check ───────────────────────────────────────────
-    global _gh_rate_remaining
-    if _gh_rate_remaining < 50:
+    search_labels = labels or ["good first issue", "help wanted"]
+
+    if language:
+        langs = [language.lower()]
+    else:
+        langs = [
+            lang
+            for lang, _ in sorted(
+                skill_json.get("languages", {}).items(),
+                key=lambda kv: kv[1],
+                reverse=True,
+            )[:3]
+        ]
+
+    # (query, language the query is restricted to)
+    queries: list[tuple[str, Optional[str]]] = []
+    for lang in langs:
+        for label in search_labels:
+            queries.append((f'label:"{label}" language:{lang} state:open is:issue', lang))
+
+    # Topic queries can't be language-checked, so skip them when filtering by language.
+    if not language and "good first issue" in search_labels:
+        for topic in skill_json.get("topics", [])[:2]:
+            queries.append((f'topic:{topic} label:"good first issue" state:open is:issue', None))
+
+    queries = queries[:max_queries]
+
+    # Rate-limit budget: skip rather than burn the search bucket (30/min
+    # authenticated) when it can't cover this request's queries.
+    search_left = rate_remaining("search")
+    if search_left is not None and search_left < len(queries):
         logger.warning(
-            "GitHub rate limit low (%d remaining) — skipping live fetch",
-            _gh_rate_remaining,
+            "GitHub search budget too low (%d left, %d queries needed) — skipping live fetch",
+            search_left,
+            len(queries),
         )
         return []
 
-    # Build query strings from fingerprint
-    queries: list[str] = []
-
-    top_langs = sorted(
-        skill_json.get("languages", {}).items(),
-        key=lambda kv: kv[1],
-        reverse=True,
-    )[:3]
-
-    for lang, _ in top_langs:
-        queries.append(f'label:"good first issue" language:{lang} state:open is:issue')
-        queries.append(f'label:"help wanted" language:{lang} state:open is:issue')
-
-    top_topics = skill_json.get("topics", [])[:2]
-    for topic in top_topics:
-        queries.append(f'topic:{topic} label:"good first issue" state:open is:issue')
-
-    # Cap at max_queries
-    queries = queries[:max_queries]
-
-    async def _run_query(q: str) -> list[dict]:
+    async def _run_query(q: str, lang: Optional[str]) -> list[dict]:
         async with _LIVE_FETCH_SEMAPHORE:
             try:
-                raw = await search_issues_free_text(
-                    q,
-                    per_page=per_language_limit,
-                )
-                results = raw.get("items", [])
-                # Normalise: attach _repo from the nested repository field
-                enriched = []
-                for issue in results:
-                    repo = issue.get("repository") or {}
-                    issue["_repo"] = repo
-                    enriched.append(issue)
-                return enriched
-            except Exception:
+                raw = await search_issues_free_text(q, per_page=per_language_limit)
+            except Exception as exc:
+                logger.warning("Live GitHub query failed (%s): %s", q, exc)
                 return []
+            enriched = []
+            for issue in raw.get("items", []):
+                if issue.get("pull_request"):
+                    continue
+                issue = dict(issue)
+                issue["_repo"] = repo_stub_from_issue(issue, language=lang)
+                enriched.append(issue)
+            return enriched
 
-    all_results = await asyncio.gather(*[_run_query(q) for q in queries])
+    all_results = await asyncio.gather(*[_run_query(q, lang) for q, lang in queries])
 
     # Flatten and deduplicate by GitHub issue ID
     seen_ids: set[int] = set()
@@ -367,3 +470,32 @@ async def fetch_live_issues_for_user(
                 deduped.append(issue)
 
     return deduped
+
+
+async def verify_oauth_token(access_token: str) -> Dict[str, Any]:
+    """Return the GitHub profile that owns ``access_token``.
+
+    This is the login proof: identity comes from GitHub's answer, never from
+    the client. Uses the user's token, not the server's GITHUB_TOKEN, and is
+    never cached.
+
+    Raises InvalidGitHubTokenError if GitHub rejects the token, GitHubAPIError on
+    any other unexpected response.
+    """
+    url = f"{settings.GITHUB_API_BASE}/user"
+    client = _get_client()
+    resp = await client.get(
+        url,
+        headers={
+            "Authorization": f"Bearer {access_token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+    )
+    if resp.status_code in (401, 403):
+        raise InvalidGitHubTokenError("GitHub rejected the access token")
+    _raise_for_status(resp, url)
+    profile = resp.json()
+    if not isinstance(profile, dict) or "id" not in profile or "login" not in profile:
+        raise GitHubAPIError(resp.status_code, "unexpected /user payload", url)
+    return profile

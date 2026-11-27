@@ -4,45 +4,48 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from app.worker import (
-    _parse_redis_url,
     cleanup_stale_issues_task,
     full_index,
     index_issues_task,
     index_language_issues,
+    redis_settings_from_url,
     shutdown,
     startup,
 )
+from arq.connections import RedisSettings
 
 
-class TestParseRedisUrl:
+class TestRedisSettingsFromUrl:
     def test_standard_url(self):
-        result = _parse_redis_url("redis://localhost:6379")
-        assert result["host"] == "localhost"
-        assert result["port"] == 6379
+        result = redis_settings_from_url("redis://localhost:6379")
+        assert isinstance(result, RedisSettings)
+        assert result.host == "localhost"
+        assert result.port == 6379
 
     def test_url_with_password(self):
-        result = _parse_redis_url("redis://:secret@host:6380")
-        assert result["host"] == "host"
-        assert result["port"] == 6380
-        assert result["password"] == "secret"
+        result = redis_settings_from_url("redis://:secret@host:6380")
+        assert result.host == "host"
+        assert result.port == 6380
+        assert result.password == "secret"
 
-    def test_url_with_username(self):
-        result = _parse_redis_url("redis://user@host:6379")
-        assert result["host"] == "host"
-        assert result["username"] == "user"
+    def test_url_with_username_and_db(self):
+        result = redis_settings_from_url("redis://user:pw@host:6379/2")
+        assert result.username == "user"
+        assert result.database == 2
 
     def test_ssl_url(self):
-        result = _parse_redis_url("rediss://localhost:6379")
-        assert result["ssl"] is True
+        assert redis_settings_from_url("rediss://localhost:6379").ssl is True
 
-    def test_invalid_url_falls_back(self):
-        result = _parse_redis_url("")
-        assert result["host"] == "localhost"
-        assert result["port"] == 6379
+    def test_non_redis_url_falls_back(self):
+        result = redis_settings_from_url("memory://")
+        assert result.host == "localhost"
+        assert result.port == 6379
 
-    def test_default_port(self):
-        result = _parse_redis_url("redis://host")
-        assert result["port"] == 6379
+    def test_worker_settings_is_redis_settings(self):
+        """ARQ crashes at startup if redis_settings is not a RedisSettings."""
+        from app.worker import WorkerSettings
+
+        assert isinstance(WorkerSettings.redis_settings, RedisSettings)
 
 
 class TestWorkerLifecycle:
@@ -136,7 +139,7 @@ class TestIndexIssuesTask:
 
         with (
             patch("app.worker.index_language_issues", new=AsyncMock(return_value={"indexed": 1})),
-            patch("app.worker.AsyncSessionLocal", mock_session_local)
+            patch("app.worker.AsyncSessionLocal", mock_session_local),
         ):
             await index_issues_task(ctx)
             assert mock_db.execute.called
@@ -155,7 +158,7 @@ class TestIndexIssuesTask:
 
         with (
             patch("app.worker.index_language_issues", new=AsyncMock(return_value={"indexed": 0})),
-            patch("app.worker.AsyncSessionLocal", mock_session_local)
+            patch("app.worker.AsyncSessionLocal", mock_session_local),
         ):
             await index_issues_task(ctx)
             assert mock_db.execute.called

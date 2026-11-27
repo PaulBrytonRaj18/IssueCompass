@@ -89,6 +89,12 @@ async def lifespan(app: FastAPI):
         await close_client()
     except Exception:
         pass
+    try:
+        from app.core.queue import close_queue
+
+        await close_queue()
+    except Exception:
+        pass
     await close_redis()
 
 

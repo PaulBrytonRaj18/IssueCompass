@@ -1,4 +1,3 @@
-import hashlib
 import logging
 import re
 from dataclasses import dataclass, field
@@ -277,7 +276,7 @@ async def smart_search(
         github_results = await _github_fallback(query, intent)
         results.extend(github_results)
 
-    if use_semantic and user and user.skill_vector and results:
+    if use_semantic and user is not None and user.skill_vector is not None and results:
         results = await _apply_semantic_scoring(results, intent)
 
     if user and user.skill_json:
@@ -367,11 +366,12 @@ async def _github_fallback(
         items = results.get("items", [])
         parsed = []
         for item in items:
-            repo_data = item.get("repository") or {}
+            repo_data = github_service.repo_stub_from_issue(item)
+            full_name = repo_data.get("full_name", "")
             parsed.append(
                 {
                     "issue": Issue(
-                        id=0,
+                        id=None,
                         github_id=item["id"],
                         number=item["number"],
                         title=item.get("title", ""),
@@ -387,22 +387,24 @@ async def _github_fallback(
                             "help wanted" in (lb.get("name", "") or "").lower()
                             for lb in item.get("labels", [])
                         ),
-                        comments=item.get("comments", 0),
+                        comments=item.get("comments") or 0,
                         created_at=parse_dt(item.get("created_at")),
                         updated_at=parse_dt(item.get("updated_at")),
                         complexity_score=0.5,
-                        repository_id=0,
+                        repository_id=None,
                     ),
                     "repository": Repository(
-                        id=0,
-                        github_id=int(hashlib.md5((repo_data.get("full_name", "") or "").encode()).hexdigest()[:8], 16),
-                        full_name=repo_data.get("full_name", ""),
-                        name=(repo_data.get("full_name") or "").split("/")[-1],
-                        owner_login=(repo_data.get("full_name") or "").split("/")[0]
-                        if repo_data.get("full_name")
-                        else "",
+                        id=None,
+                        full_name=full_name,
+                        name=repo_data.get("name", ""),
+                        owner_login=full_name.split("/")[0] if full_name else "",
                         html_url=repo_data.get("html_url", ""),
-                        stars=repo_data.get("stargazers_count", 0),
+                        # Unsaved ORM objects don't get column defaults, and
+                        # the scorers compare these numerically.
+                        stars=repo_data.get("stargazers_count") or 0,
+                        forks=repo_data.get("forks_count") or 0,
+                        is_archived=False,
+                        last_indexed=None,
                         primary_language=repo_data.get("language"),
                         description=repo_data.get("description"),
                     ),
@@ -450,7 +452,7 @@ async def _apply_semantic_scoring(
 
     for r in results:
         issue = r["issue"]
-        if issue.skill_vector and query_vector:
+        if issue.skill_vector is not None and query_vector is not None:
             vec_sim = matching_service.cosine_similarity(query_vector, issue.skill_vector)
             r["match_score"] = round(r["match_score"] * 0.6 + vec_sim * 0.4, 4)
             if vec_sim > 0.5:

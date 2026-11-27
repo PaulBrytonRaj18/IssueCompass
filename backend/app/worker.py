@@ -7,9 +7,9 @@ Or via:    python -m app.worker
 import asyncio
 import logging
 from typing import Optional
-from urllib.parse import urlparse
 
 from arq import cron
+from arq.connections import RedisSettings
 from sqlalchemy import text
 
 from app.core.cache import close_redis, init_redis
@@ -51,16 +51,17 @@ async def index_language_issues(ctx, language: str, label: str = "good first iss
         try:
             result = await github_service.search_issues_global(
                 language=language, label=label, per_page=50
-            )
+            )  # raises GitHubAPIError on failure -> reported in the job result
             items = result.get("items", [])
             if not items:
                 return {"language": language, "label": label, "indexed": 0}
 
             parsed = []
             for item in items:
-                repo_url = item.get("repository_url", "")
-                repo_full_name = repo_url.replace("https://api.github.com/repos/", "")
-                if not repo_full_name or "/" not in repo_full_name:
+                repo_full_name = github_service.repo_full_name_from_url(
+                    item.get("repository_url", "")
+                )
+                if not repo_full_name:
                     continue
                 repo_data = item.get("repository") or {}
                 parsed.append(
@@ -98,7 +99,10 @@ async def index_language_issues(ctx, language: str, label: str = "good first iss
                         "owner_login": full_name.split("/")[0],
                         "html_url": f"https://github.com/{full_name}",
                         "stars": rd.get("stargazers_count", 0),
-                        "primary_language": rd.get("language"),
+                        # Issue search doesn't return repo metadata; the queried
+                        # language is the best available value until repos are
+                        # fetched directly.
+                        "primary_language": rd.get("language") or language,
                         "topics": rd.get("topics", []),
                         "description": rd.get("description"),
                     }
@@ -294,33 +298,20 @@ async def cleanup_stale_issues_task(ctx: dict) -> None:
             logger.error("Stale issue cleanup failed: %s", exc)
 
 
-def _parse_redis_url(url: str) -> dict:
-    """Parse a Redis URL into ARQ-compatible redis_settings dict.
+def redis_settings_from_url(url: str) -> RedisSettings:
+    """ARQ connection settings from REDIS_URL (redis://, rediss://, auth and db index).
 
-    Handles: redis://localhost:6379, redis://:pass@host:port, rediss://...
-    Falls back to sensible defaults on parse failure.
+    ARQ needs a RedisSettings instance; passing a dict crashes the worker at
+    startup.
     """
-    try:
-        parsed = urlparse(url)
-        result = {
-            "host": parsed.hostname or "localhost",
-            "port": parsed.port or 6379,
-        }
-        if parsed.password:
-            result["password"] = parsed.password
-        if parsed.username:
-            result["username"] = parsed.username
-        # Support Redis SSL
-        if parsed.scheme == "rediss":
-            result["ssl"] = True
-        return result
-    except Exception as e:
-        logger.warning("Failed to parse REDIS_URL '%s', using defaults: %s", url, e)
-        return {"host": "localhost", "port": 6379}
+    if not url or not url.startswith(("redis://", "rediss://", "unix://")):
+        logger.warning("REDIS_URL is not a redis URL; ARQ will use localhost:6379")
+        return RedisSettings()
+    return RedisSettings.from_dsn(url)
 
 
 class WorkerSettings:
-    redis_settings = _parse_redis_url(settings.REDIS_URL)
+    redis_settings = redis_settings_from_url(settings.REDIS_URL)
     functions = [full_index, index_language_issues, index_issues_task, cleanup_stale_issues_task]
     on_startup = startup
     on_shutdown = shutdown

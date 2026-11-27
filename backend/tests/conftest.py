@@ -11,7 +11,7 @@ import pytest
 os.environ["GITHUB_TOKEN"] = "test_github_token"
 os.environ["OAUTH_GITHUB_CLIENT_ID"] = "test_client_id"
 os.environ["OAUTH_GITHUB_CLIENT_SECRET"] = "test_client_secret"
-os.environ["SECRET_KEY"] = "test_secret_key_not_default"
+os.environ["SECRET_KEY"] = "test_secret_key_not_default_0123456789abcdef"
 os.environ["DATABASE_URL"] = "postgresql://test_user:test_pass@localhost:59999/test_issuecompass"
 os.environ["AI_ENABLED"] = "false"
 os.environ["GROQ_API_KEY"] = ""

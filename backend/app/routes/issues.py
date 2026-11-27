@@ -2,13 +2,14 @@ import hashlib
 import logging
 from typing import Dict, List, Literal, Optional
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import and_, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core import queue
 from app.core.cache import cache_get, cache_set
 from app.core.database import get_db
-from app.core.dependencies import get_current_user, get_optional_current_user
+from app.core.dependencies import get_admin_user, get_current_user, get_optional_current_user
 from app.core.ratelimit import limiter
 from app.core.utils import parse_dt
 from app.models.models import Issue, Repository, SavedIssue, User
@@ -102,26 +103,35 @@ async def get_matched_issues(
     )
 
 
-@router.post("/index")
-@limiter.limit("3/minute")  # Strict: triggers background worker
+DEFAULT_INDEX_LANGUAGES = ["python", "javascript", "typescript", "go", "rust"]
+
+
+@router.post("/index", status_code=202)
+@limiter.limit("3/minute")
 async def index_issues(
     request: Request,
-    background_tasks: BackgroundTasks,
-    languages: List[str] = Query(default=["python", "javascript", "typescript", "go", "rust"]),
-    current_user: User = Depends(get_current_user),
+    languages: List[str] = Query(default=DEFAULT_INDEX_LANGUAGES),
+    admin: User = Depends(get_admin_user),
 ):
     """
-    Trigger background indexing of issues.
-    Uses ARQ worker when available, falls back to BackgroundTasks.
-    Rate-limited to 3/minute to prevent abuse.
-    """
-    from app.worker import full_index
+    Queue a full index run on the ARQ worker. Admin only.
 
-    background_tasks.add_task(full_index, None, languages)
-    return {
-        "message": "Issue indexing started in background",
-        "languages": languages,
-    }
+    ``languages`` may be repeated (``?languages=go&languages=rust``) or
+    comma-separated (``?languages=go,rust``).
+    """
+    langs = sorted(
+        {part.strip().lower() for item in languages for part in item.split(",") if part.strip()}
+    )
+    if not langs:
+        raise HTTPException(status_code=422, detail="Give at least one language.")
+    try:
+        job_id = await queue.enqueue("full_index", langs)
+    except queue.QueueUnavailableError:
+        raise HTTPException(
+            status_code=503,
+            detail="The job queue is unavailable, so indexing was not started.",
+        )
+    return {"message": "Indexing queued", "job_id": job_id, "languages": langs}
 
 
 @router.post("/save/{issue_id}")
@@ -209,9 +219,13 @@ async def get_trending_issues(
     if cached:
         return TrendingResult(**cached)
 
-    trending_repos = await github_service.search_trending_repos(
-        language=language, per_page=min(limit, 30)
-    )
+    try:
+        trending_repos = await github_service.search_trending_repos(
+            language=language, per_page=min(limit, 30)
+        )
+    except github_service.GitHubAPIError as exc:
+        logger.warning("Trending: GitHub repository search failed: %s", exc)
+        return TrendingResult(matches=[], total=0, language=language)
 
     if not trending_repos:
         return TrendingResult(matches=[], total=0, language=language)
@@ -255,15 +269,18 @@ async def get_trending_issues(
                         }
                     )
             else:
-                github_issues = await github_service.fetch_issues_for_repo(
-                    full_name=full_name, labels="good first issue", per_page=3
-                )
+                try:
+                    github_issues = await github_service.fetch_issues_for_repo(
+                        full_name=full_name, labels="good first issue", per_page=3
+                    )
+                except github_service.GitHubAPIError as exc:
+                    logger.warning("Trending: issues for %s unavailable: %s", full_name, exc)
+                    continue
                 for item in github_issues:
-                    _stable_id = int(hashlib.md5(full_name.encode()).hexdigest()[:8], 16)
                     matches_raw.append(
                         {
                             "issue": Issue(
-                                id=0,
+                                id=None,
                                 github_id=item["id"],
                                 number=item["number"],
                                 title=item.get("title", ""),
@@ -280,18 +297,20 @@ async def get_trending_issues(
                                 created_at=parse_dt(item.get("created_at")),
                                 updated_at=parse_dt(item.get("updated_at")),
                                 complexity_score=0.5,
-                                repository_id=0,
+                                repository_id=None,
                             ),
                             "repository": Repository(
-                                id=0,
-                                github_id=_stable_id,
+                                id=None,
+                                github_id=repo_data.get("id"),
                                 full_name=full_name,
                                 name=full_name.split("/")[-1],
                                 owner_login=full_name.split("/")[0],
                                 html_url=repo_data.get(
                                     "html_url", f"https://github.com/{full_name}"
                                 ),
-                                stars=repo_data.get("stargazers_count", 0),
+                                stars=repo_data.get("stargazers_count") or 0,
+                                forks=repo_data.get("forks_count") or 0,
+                                is_archived=False,
                                 primary_language=repo_data.get("language"),
                                 description=repo_data.get("description"),
                             ),
@@ -337,7 +356,12 @@ async def smart_search_issues(
     """Smart search with natural language understanding + optional personalization. Rate-limited to 20/min. Cached 10 min."""
     user = current_user
 
-    cache_key = f"smart:{q}:{language or ''}:{difficulty or ''}:{label or ''}:{limit}:{offset}:{'auth' if user else 'anon'}"
+    # Personalised rankings differ per user, so the key carries the user id.
+    query_hash = hashlib.sha256(q.strip().lower().encode()).hexdigest()[:24]
+    cache_key = (
+        f"smart:{user.id if user else 'anon'}:{query_hash}:"
+        f"{language or ''}:{difficulty or ''}:{label or ''}:{limit}:{offset}"
+    )
     cached = await cache_get(cache_key)
     if cached:
         return SmartSearchResult(**cached)

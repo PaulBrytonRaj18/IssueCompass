@@ -25,7 +25,13 @@ async def analyze_github_profile(
     """
     Fetch GitHub data for a user, build skill fingerprint, store as vector.
     This is the core skill-building endpoint. Rate-limited to 5/min.
+    Only the signed-in user's own GitHub account can be analysed.
     """
+    if username.lower() != (current_user.github_username or "").lower():
+        raise HTTPException(
+            status_code=403,
+            detail="You can only analyse your own GitHub profile.",
+        )
     repos = await github_service.fetch_user_repos(username)
     if not repos:
         raise HTTPException(
