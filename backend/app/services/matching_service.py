@@ -1,3 +1,17 @@
+"""Personalised issue matching: indexed issues + live GitHub results.
+
+Pipeline for one request:
+  1. Candidates from PostgreSQL: nearest neighbours by pgvector distance
+     (only issues embedded with the user's embedding model), topped up with
+     recent issues in the user's languages so users without a vector still
+     get results.
+  2. Live candidates from GitHub search, enriched with metadata of
+     repositories already in the database.
+  3. Every candidate is scored once by ``scoring_service.score_issue``.
+  4. Live results that score well are queued for the worker to store, so
+     they become saveable and get full metadata next time.
+"""
+
 from __future__ import annotations
 
 import asyncio
@@ -7,59 +21,37 @@ import logging
 from datetime import datetime, timezone
 from typing import Any, Dict, List
 
-import numpy as np
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.cache import cache_get, cache_set
-from app.core.utils import parse_dt
+from app.core.config import get_settings
 from app.models.models import Issue, Repository, User
-from app.services.scoring_service import (
-    SCORE_WEIGHTS,
-    build_live_issue_explanation,
-    compute_freshness_score,
-    compute_interest_match,
-    compute_popularity_score,
-    compute_repo_activity_score,
-    safe_explain_score,
-    score_live_issue,
-)
-from app.services.skill_service import _stable_hash, issue_text_to_vector
+from app.services import scoring_service, taxonomy
+from app.services.scoring_service import cosine_similarity  # noqa: F401  (re-export)
 
 logger = logging.getLogger("issuecompass.matching")
 
-# Redis TTL for live-match cache (seconds)
-LIVE_MATCH_CACHE_TTL = 180  # 3 minutes
+LIVE_MATCH_CACHE_TTL = 180  # seconds
 
-# Minimum composite score for a live issue to be persisted to PostgreSQL
-PERSIST_SCORE_THRESHOLD = 0.65
+# Candidate pool sizes for the database stage.
+VECTOR_CANDIDATES = 300
+LANGUAGE_CANDIDATES = 200
 
-
-def cosine_similarity(vec_a: List[float], vec_b: List[float]) -> float:
-    a = np.array(vec_a, dtype=np.float32)
-    b = np.array(vec_b, dtype=np.float32)
-    norm_a = np.linalg.norm(a)
-    norm_b = np.linalg.norm(b)
-    if norm_a == 0 or norm_b == 0:
-        return 0.0
-    return float(np.dot(a, b) / (norm_a * norm_b))
+DIFFICULTY_RANGES = {
+    "beginner": (0.0, 0.4),
+    "intermediate": (0.4, 0.7),
+    "advanced": (0.7, 1.0),
+}
 
 
-def find_matching_skills(
-    user_skills: Dict[str, Any],
-    issue_skills: Dict[str, Any],
-) -> List[str]:
-    user_langs = set(user_skills.get("languages", {}).keys())
-    user_topics = set(user_skills.get("topics", []))
-    user_top = set(user_skills.get("top_skills", []))
+def find_matching_skills(user_skills: Dict[str, Any], issue_skills: Dict[str, Any]) -> List[str]:
+    """Skills the user has that the issue needs (canonical names)."""
+    from app.services import skill_service
 
-    issue_cats = issue_skills.get("categories", {})
-    matching = set()
-    for cat_skills in issue_cats.values():
-        for skill in cat_skills:
-            if skill in user_langs or skill in user_topics or skill in user_top:
-                matching.add(skill)
-    return list(matching)[:5]
+    have = skill_service.user_skill_set(user_skills or {})
+    need = skill_service.issue_skill_set(issue_skills or {})
+    return sorted(have & need)[:5]
 
 
 def _fingerprint_cache_key(
@@ -73,13 +65,13 @@ def _fingerprint_cache_key(
     and a hash of the fingerprint (re-analysis changes the key, so stale
     matches are never served after a profile update).
     """
-    canonical = json.dumps(
+    canonical_json = json.dumps(
         {"skills": skill_json, "filters": filters or {}},
         sort_keys=True,
         separators=(",", ":"),
         default=str,
     )
-    digest = hashlib.md5(canonical.encode()).hexdigest()[:16]
+    digest = hashlib.md5(canonical_json.encode()).hexdigest()[:16]
     return f"live_matches:{user_id if user_id is not None else 'anon'}:{digest}"
 
 
@@ -128,19 +120,14 @@ def _live_match_passes_filters(match: dict, filters: dict) -> bool:
     return True
 
 
-def _convert_raw_issue_to_match_dict(
-    raw_issue: dict,
-    raw_repo: dict,
-    user_skills: dict,
-    proxy_score: float,
-) -> dict:
-    """
-    Convert a raw GitHub Search API issue object into the internal match dict
-    shape used by the API response serialiser.
-    """
+# ── Live result shaping ───────────────────────────────────────────────────
+
+
+def _convert_raw_issue_to_match_dict(raw_issue: dict, raw_repo: dict) -> dict:
+    """Raw GitHub search item -> internal match dict (scored later)."""
     labels = [lbl["name"] for lbl in raw_issue.get("labels", [])]
-    now_iso = datetime.now(timezone.utc).isoformat()
-    matching_skills = _find_live_matching_skills(user_skills, raw_issue, raw_repo)
+    lowered = [label.lower() for label in labels]
+    full_name = raw_repo.get("full_name") or ""
     return {
         "issue": {
             "id": None,
@@ -151,8 +138,8 @@ def _convert_raw_issue_to_match_dict(
             "html_url": raw_issue.get("html_url", ""),
             "state": "open",
             "labels": labels,
-            "is_good_first_issue": "good first issue" in [label.lower() for label in labels],
-            "is_help_wanted": "help wanted" in [label.lower() for label in labels],
+            "is_good_first_issue": "good first issue" in lowered,
+            "is_help_wanted": "help wanted" in lowered,
             "required_skills": {},
             "complexity_score": 0.5,
             "comments": raw_issue.get("comments", 0),
@@ -161,182 +148,63 @@ def _convert_raw_issue_to_match_dict(
         },
         "repository": {
             "id": None,
-            "full_name": raw_repo.get("full_name", ""),
-            "name": raw_repo.get("name", ""),
+            "full_name": full_name,
+            "name": raw_repo.get("name") or (full_name.split("/")[-1] if full_name else ""),
             "description": raw_repo.get("description"),
             "owner_login": (raw_repo.get("owner") or {}).get("login")
-            or (
-                (raw_repo.get("full_name") or "").split("/")[0] if raw_repo.get("full_name") else ""
-            ),
+            or (full_name.split("/")[0] if full_name else ""),
             "html_url": raw_repo.get("html_url", ""),
-            "stars": raw_repo.get("stargazers_count") or raw_repo.get("stars", 0),
-            "primary_language": raw_repo.get("language", ""),
-            "topics": raw_repo.get("topics", []),
+            # None = unknown (search results carry no repository metadata)
+            "stars": raw_repo.get("stargazers_count"),
+            "forks": raw_repo.get("forks_count"),
+            "primary_language": raw_repo.get("language"),
+            "topics": raw_repo.get("topics") or [],
+            "pushed_at": raw_repo.get("pushed_at"),
+            "is_archived": bool(raw_repo.get("archived", False)),
         },
-        "match_score": proxy_score,
-        "matching_skills": matching_skills,
-        "why_matched": build_live_issue_explanation(user_skills, raw_issue, raw_repo, proxy_score),
         "_is_live": True,
         "_raw_github_id": raw_issue.get("id"),
+        "_raw": {k: v for k, v in raw_issue.items() if k != "_repo"},
         "is_live_result": True,
-        "live_fetched_at": now_iso,
+        "live_fetched_at": datetime.now(timezone.utc).isoformat(),
     }
 
 
-def _find_live_matching_skills(
-    user_skills: dict,
-    raw_issue: dict,
-    raw_repo: dict,
-) -> list[str]:
-    """Return skills that overlap between user fingerprint and live issue."""
-    user_set: set[str] = set()
-    user_set.update(k.lower() for k in user_skills.get("languages", {}).keys())
-    user_set.update(t.lower() for t in user_skills.get("topics", []))
-    user_set.update(s.lower() for s in user_skills.get("top_skills", []))
-
-    issue_set = set()
-    repo_lang = (raw_repo.get("language") or "").lower()
-    if repo_lang:
-        issue_set.add(repo_lang)
-    issue_set.update(t.lower() for t in (raw_repo.get("topics") or []))
-    issue_set.update(lbl["name"].lower() for lbl in raw_issue.get("labels", []))
-    return sorted(user_set & issue_set)
-
-
-async def _persist_high_score_issues(
-    live_matches: list[dict],
-) -> None:
-    """
-    Background fire-and-forget task.
-    For each live match above PERSIST_SCORE_THRESHOLD, upsert the issue into
-    the PostgreSQL issues table and generate a skill_vector embedding.
-
-    Creates its own database session so it can safely run as a background
-    task without holding a reference to the request-scoped session.
-    """
-    from app.core.database import AsyncSessionLocal
-
-    async with AsyncSessionLocal() as db:
-        high_score = [
-            m
-            for m in live_matches
-            if m.get("match_score", 0) >= PERSIST_SCORE_THRESHOLD and m.get("_raw_github_id")
-        ]
-
-        if not high_score:
-            return
-
-        failure_count = 0
-        for match in high_score:
-            try:
-                github_id = match["_raw_github_id"]
-
-                result = await db.execute(select(Issue).where(Issue.github_id == github_id))
-                existing = result.scalar_one_or_none()
-                if existing:
-                    updated_at = parse_dt(match["issue"].get("updated_at"))
-                    if updated_at is not None:
-                        existing.updated_at = updated_at
-                    existing.comments = match["issue"].get("comments", existing.comments)
-                    continue
-
-                repo_result = await db.execute(
-                    select(Repository).where(
-                        Repository.full_name == match["repository"]["full_name"]
-                    )
-                )
-                repo_obj = repo_result.scalar_one_or_none()
-                if not repo_obj:
-                    repo_obj = Repository(
-                        github_id=_stable_hash(match["repository"]["full_name"], 2**31),
-                        full_name=match["repository"]["full_name"],
-                        name=match["repository"]["name"],
-                        owner_login=match["repository"]["owner_login"],
-                        html_url=match["repository"]["html_url"],
-                        stars=match["repository"]["stars"],
-                        primary_language=match["repository"]["primary_language"],
-                        topics=match["repository"]["topics"],
-                        is_archived=False,
-                    )
-                    db.add(repo_obj)
-                    await db.flush()
-
-                vector = await issue_text_to_vector(
-                    title=match["issue"]["title"],
-                    body=match["issue"].get("body") or "",
-                    labels=match["issue"].get("labels") or [],
-                )
-
-                new_issue = Issue(
-                    github_id=github_id,
-                    number=match["issue"]["number"],
-                    title=match["issue"]["title"],
-                    body=(match["issue"].get("body") or "")[:10000],
-                    html_url=match["issue"]["html_url"],
-                    state="open",
-                    labels=match["issue"]["labels"],
-                    is_good_first_issue=match["issue"]["is_good_first_issue"],
-                    is_help_wanted=match["issue"]["is_help_wanted"],
-                    comments=match["issue"]["comments"],
-                    created_at=parse_dt(match["issue"].get("created_at")),
-                    updated_at=parse_dt(match["issue"].get("updated_at")),
-                    skill_vector=vector,
-                    complexity_score=0.5,
-                    required_skills={},
-                    repository_id=repo_obj.id,
-                )
-                db.add(new_issue)
-
-            except Exception as exc:
-                failure_count += 1
-                logger.error(
-                    "Failed to persist live issue github_id=%s, title=%s: %s",
-                    match.get("_raw_github_id"),
-                    match.get("issue", {}).get("title", "?"),
-                    exc,
-                )
-
-        try:
-            await db.commit()
-            success_count = len(high_score) - failure_count
-            logger.info(
-                "Persist result: %d succeeded, %d failed out of %d high-score issues",
-                success_count,
-                failure_count,
-                len(high_score),
-            )
-        except Exception as exc:
-            await db.rollback()
-            logger.error("Commit failed during live issue persistence: %s", exc)
+async def _enrich_live_repositories(db: AsyncSession, live: list[dict]) -> None:
+    """Fill live results' repository metadata from repositories we already store."""
+    names = {m["repository"]["full_name"] for m in live if m["repository"]["full_name"]}
+    if not names:
+        return
+    rows = (await db.execute(select(Repository).where(Repository.full_name.in_(names)))).scalars()
+    known = {r.full_name: r for r in rows}
+    for match in live:
+        repo = known.get(match["repository"]["full_name"])
+        if repo is None:
+            continue
+        match["repository"].update(
+            {
+                "id": repo.id,
+                "description": repo.description,
+                "stars": repo.stars,
+                "forks": repo.forks,
+                "primary_language": repo.primary_language
+                or match["repository"]["primary_language"],
+                "topics": repo.topics or [],
+                "pushed_at": repo.pushed_at,
+                "is_archived": repo.is_archived,
+            }
+        )
 
 
-async def _get_db_matched_issues(
-    db: AsyncSession,
-    user: User,
-    limit: int,
-    offset: int,
-    filters: dict,
-) -> list[dict]:
-    """
-    Query the local PostgreSQL issues table using pgvector cosine similarity
-    against the user's skill_vector. This is the original matching logic,
-    extracted from the old get_matched_issues() body.
-    """
-    if user.skill_vector is None:
-        return []
+# ── Candidate selection ───────────────────────────────────────────────────
 
-    pool_size = min(max(offset + limit, limit * 5), 500)
 
+def _filtered_issue_query(filters: dict):
     stmt = (
         select(Issue, Repository)
         .join(Repository, Issue.repository_id == Repository.id)
-        .where(
-            Issue.state == "open",
-            Issue.skill_vector.isnot(None),
-            Repository.is_archived.is_(False),
-        )
+        .where(Issue.state == "open", Repository.is_archived.is_(False))
     )
-
     if filters.get("language"):
         stmt = stmt.where(Repository.primary_language.ilike(filters["language"]))
     if filters.get("is_good_first_issue"):
@@ -344,82 +212,78 @@ async def _get_db_matched_issues(
     if filters.get("is_help_wanted"):
         stmt = stmt.where(Issue.is_help_wanted.is_(True))
     if filters.get("difficulty"):
-        difficulty_map = {
-            "beginner": (0.0, 0.4),
-            "intermediate": (0.4, 0.7),
-            "advanced": (0.7, 1.0),
-        }
-        lo, hi = difficulty_map.get(filters["difficulty"], (0.0, 1.0))
+        lo, hi = DIFFICULTY_RANGES.get(filters["difficulty"], (0.0, 1.0))
         stmt = stmt.where(Issue.complexity_score.between(lo, hi))
+    return stmt
 
-    stmt = stmt.limit(pool_size)
 
-    result = await db.execute(stmt)
-    rows = result.all()
+def _user_github_languages(skill_json: dict, limit: int = 5) -> list[str]:
+    langs = sorted((skill_json.get("languages") or {}).items(), key=lambda kv: -kv[1])[:limit]
+    names = []
+    for lang, _ in langs:
+        names.append(taxonomy.github_language(lang) or lang)
+    return names
 
-    if not rows:
-        return []
 
-    user_vec = user.skill_vector
-    user_skills = user.skill_json or {}
+async def _get_db_candidates(db: AsyncSession, user: User, filters: dict) -> list[tuple]:
+    """(Issue, Repository) rows worth scoring for this user."""
+    rows: list[tuple] = []
+    seen: set[int] = set()
 
+    if user.skill_vector is not None and user.embedding_model:
+        # Nearest neighbours via pgvector (uses the HNSW index on open issues).
+        stmt = (
+            _filtered_issue_query(filters)
+            .where(
+                Issue.skill_vector.isnot(None),
+                Issue.embedding_model == user.embedding_model,
+            )
+            .order_by(Issue.skill_vector.cosine_distance(user.skill_vector))
+            .limit(VECTOR_CANDIDATES)
+        )
+        for issue, repo in (await db.execute(stmt)).all():
+            seen.add(issue.id)
+            rows.append((issue, repo))
+
+    languages = _user_github_languages(user.skill_json or {})
+    if languages:
+        stmt = (
+            _filtered_issue_query(filters)
+            .where(or_(*[Repository.primary_language.ilike(lang) for lang in languages]))
+            .order_by(Issue.updated_at.desc().nullslast())
+            .limit(LANGUAGE_CANDIDATES)
+        )
+        for issue, repo in (await db.execute(stmt)).all():
+            if issue.id not in seen:
+                seen.add(issue.id)
+                rows.append((issue, repo))
+    return rows
+
+
+def _scored_db_match(issue: Issue, repo: Repository, user: User) -> dict:
+    breakdown = scoring_service.score_issue(
+        user.skill_json, issue, repo, user.skill_vector, user.embedding_model
+    )
+    return {
+        "issue": issue,
+        "repository": repo,
+        "match_score": breakdown.total,
+        "matching_skills": breakdown.matched_skills,
+        "why_matched": breakdown.explanation,
+        "_is_live": False,
+        "_raw_github_id": issue.github_id,
+        "is_live_result": False,
+        "live_fetched_at": None,
+    }
+
+
+async def _get_db_matched_issues(db: AsyncSession, user: User, filters: dict) -> list[dict]:
     matches = []
-    for issue, repo in rows:
+    for issue, repo in await _get_db_candidates(db, user, filters):
         try:
-            skill_sim = cosine_similarity(user_vec, issue.skill_vector)
-
-            activity = compute_repo_activity_score(repo)
-            freshness = compute_freshness_score(issue)
-            popularity = compute_popularity_score(issue, repo)
-            interest = compute_interest_match(
-                user_skills,
-                issue.required_skills or {},
-            )
-
-            final_score = (
-                skill_sim * SCORE_WEIGHTS["skill_match"]
-                + popularity * SCORE_WEIGHTS["popularity"]
-                + interest * SCORE_WEIGHTS["interest_match"]
-                + activity * SCORE_WEIGHTS["repo_activity"]
-                + freshness * SCORE_WEIGHTS["freshness"]
-            )
-
-            matched_skills = find_matching_skills(
-                user_skills,
-                issue.required_skills or {},
-            )
-
-            explanation = safe_explain_score(
-                skill_sim,
-                activity,
-                freshness,
-                interest,
-                popularity,
-                matched_skills,
-                fallback_score=final_score,
-                issue_id=issue.github_id,
-            )
-
-            matches.append(
-                {
-                    "issue": issue,
-                    "repository": repo,
-                    "match_score": round(final_score, 4),
-                    "matching_skills": matched_skills,
-                    "why_matched": explanation,
-                    "_is_live": False,
-                    "_raw_github_id": issue.github_id,
-                    "is_live_result": False,
-                    "live_fetched_at": None,
-                }
-            )
+            matches.append(_scored_db_match(issue, repo, user))
         except Exception as exc:
-            logger.warning(
-                "Skipping issue github_id=%s due to scoring error: %s",
-                issue.github_id,
-                exc,
-            )
-
+            logger.warning("Skipping issue github_id=%s: scoring error %s", issue.github_id, exc)
     return matches
 
 
@@ -428,18 +292,13 @@ async def _get_live_matched_issues(
     github_service_instance,
     filters: dict | None = None,
 ) -> list[dict]:
-    """
-    Fetch live issues from GitHub and score them with the proxy scorer.
-    Returns a list of match dicts in the same shape as _get_db_matched_issues.
-    """
+    """Live GitHub candidates (unscored), filtered like the DB query."""
     filters = filters or {}
     if not skill_json or github_service_instance is None:
         return []
-
     include_live, labels = _live_search_plan(filters)
     if not include_live:
         return []
-
     try:
         raw_issues = await github_service_instance.fetch_live_issues_for_user(
             skill_json=skill_json,
@@ -454,15 +313,40 @@ async def _get_live_matched_issues(
 
     matches = []
     for raw_issue in raw_issues:
-        raw_repo = raw_issue.get("_repo") or {}
-        proxy_score = score_live_issue(skill_json, raw_issue, raw_repo)
-        if proxy_score < 0.10:
+        if raw_issue.get("pull_request"):
             continue
-        match_dict = _convert_raw_issue_to_match_dict(raw_issue, raw_repo, skill_json, proxy_score)
-        if _live_match_passes_filters(match_dict, filters):
-            matches.append(match_dict)
-
+        match = _convert_raw_issue_to_match_dict(raw_issue, raw_issue.get("_repo") or {})
+        if _live_match_passes_filters(match, filters):
+            matches.append(match)
     return matches
+
+
+def _score_live(match: dict, user: User) -> None:
+    breakdown = scoring_service.score_issue(
+        user.skill_json,
+        match["issue"],
+        match["repository"],
+        user.skill_vector,
+        user.embedding_model,
+    )
+    match["match_score"] = breakdown.total
+    match["matching_skills"] = breakdown.matched_skills
+    match["why_matched"] = breakdown.explanation + " (live from GitHub)"
+    # Response models need integers; None meant "unknown" only for scoring.
+    match["repository"]["stars"] = match["repository"].get("stars") or 0
+
+
+async def _queue_live_for_storage(live: list[dict]) -> None:
+    threshold = get_settings().PERSIST_LIVE_SCORE_THRESHOLD
+    items = [m["_raw"] for m in live if m.get("match_score", 0) >= threshold and m.get("_raw")]
+    if not items:
+        return
+    from app.core import queue
+
+    try:
+        await queue.enqueue("store_issue_items", items)
+    except queue.QueueUnavailableError:
+        logger.info("Queue unavailable; %d live issues not stored this time", len(items))
 
 
 async def get_matched_issues(
@@ -474,105 +358,65 @@ async def get_matched_issues(
     github_service_instance=None,
     cache=None,
 ) -> list[dict]:
-    """
-    Return personalised, scored issue matches for a user.
-
-    Merges:
-      1. DB issues matched via pgvector cosine similarity (existing behaviour).
-      2. Live GitHub Search results built from user's skill fingerprint (new).
-
-    Results are cached in Redis for LIVE_MATCH_CACHE_TTL seconds keyed on a
-    hash of the user's skill_json so similar users share cache entries.
-    """
+    """Personalised, ranked issue matches for a user (see module docstring)."""
     filters = filters or {}
     skill_json = user.skill_json or {}
 
-    # ── Try Redis cache first ────────────────────────────────────────────────
     cache_key = _fingerprint_cache_key(skill_json, user_id=user.id, filters=filters)
     if cache:
         try:
             cached = await cache_get(cache_key)
             if cached:
-                logger.debug("Live match cache HIT key=%s", cache_key)
-                all_matches = cached
-                return all_matches[offset : offset + limit]
+                return cached[offset : offset + limit]
         except Exception as exc:
             logger.warning("Redis cache read failed: %s", exc)
 
-    # ── Run DB query and live fetch concurrently ─────────────────────────────
-    db_task = asyncio.create_task(
-        _get_db_matched_issues(db, user, limit=limit * 3, offset=0, filters=filters)
-    )
-
+    db_task = asyncio.create_task(_get_db_matched_issues(db, user, filters))
     live_task = asyncio.create_task(
-        _get_live_matched_issues(
-            skill_json=skill_json,
-            github_service_instance=github_service_instance,
-            filters=filters,
-        )
+        _get_live_matched_issues(skill_json, github_service_instance, filters)
     )
-
-    gather_result: tuple[Any, Any] = await asyncio.gather(
-        db_task,
-        live_task,
-        return_exceptions=True,
-    )
-    db_results_or_err, live_results_or_err = gather_result
+    db_result: list[dict] | BaseException
+    live_result: list[dict] | BaseException
+    db_result, live_result = await asyncio.gather(db_task, live_task, return_exceptions=True)
 
     db_results: list[dict] = []
-    if isinstance(db_results_or_err, Exception):
-        logger.error("DB matching task failed: %s", db_results_or_err)
+    if isinstance(db_result, BaseException):
+        logger.error("DB matching failed: %s", db_result)
     else:
-        db_results = db_results_or_err
+        db_results = db_result
+    live_results: list[dict] = [] if isinstance(live_result, BaseException) else live_result
+    if isinstance(live_result, BaseException):
+        logger.error("Live GitHub matching failed: %s", live_result)
 
-    live_results: list[dict] = []
-    if isinstance(live_results_or_err, Exception):
-        logger.error("Live GitHub fetch task failed: %s", live_results_or_err)
-    else:
-        live_results = live_results_or_err
+    # DB results win when the same issue appears in both.
+    db_ids = {r["_raw_github_id"] for r in db_results if r.get("_raw_github_id") is not None}
+    unique_live = [r for r in live_results if r.get("_raw_github_id") not in db_ids]
 
-    # ── Deduplicate: DB results win over live if same github_id ─────────────
-    db_github_ids: set[int] = set()
-    for r in db_results:
-        raw_id = r.get("_raw_github_id")
-        if raw_id is not None:
-            db_github_ids.add(raw_id)
-    unique_live = [r for r in live_results if r.get("_raw_github_id") not in db_github_ids]
-
-    all_matches = db_results + unique_live
-
-    # ── Re-rank the unified list ─────────────────────────────────────────────
-    if user.skill_vector is not None:
-        from app.services.search_service import re_rank_results
-
-        all_matches = re_rank_results(all_matches, user)
-    else:
-        all_matches.sort(key=lambda m: m.get("match_score", 0), reverse=True)
-
-    # ── Fire-and-forget persistence for high-score live issues ───────────────
     if unique_live:
-        _spawn_background(_persist_high_score_issues(unique_live))
+        try:
+            await _enrich_live_repositories(db, unique_live)
+        except Exception as exc:
+            logger.warning("Live repository enrichment failed: %s", exc)
+        for match in unique_live:
+            _score_live(match, user)
+        _spawn_background(_queue_live_for_storage(unique_live))
 
-    # ── Cache the full ranked list ───────────────────────────────────────────
+    all_matches = sorted(db_results + unique_live, key=lambda m: m["match_score"], reverse=True)
+
     if cache and all_matches:
         try:
             serialisable = []
             for m in all_matches:
-                entry = dict(m)
+                entry = {k: v for k, v in m.items() if k != "_raw"}
                 if isinstance(entry.get("issue"), Issue):
                     entry["issue"] = _issue_orm_to_dict(entry["issue"])
                 if isinstance(entry.get("repository"), Repository):
                     entry["repository"] = _repo_orm_to_dict(entry["repository"])
                 serialisable.append(entry)
-            await cache_set(
-                cache_key,
-                serialisable,
-                ttl=LIVE_MATCH_CACHE_TTL,
-            )
+            await cache_set(cache_key, serialisable, ttl=LIVE_MATCH_CACHE_TTL)
         except Exception as exc:
             logger.warning("Redis cache write failed: %s", exc)
 
-    # ── Paginate and return ──────────────────────────────────────────────────
     return all_matches[offset : offset + limit]
 
 

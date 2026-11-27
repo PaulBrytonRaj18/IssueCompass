@@ -9,6 +9,7 @@ from tenacity import retry, stop_after_attempt, wait_exponential
 
 from app.core.cache import cache_get, cache_set
 from app.core.config import get_settings
+from app.core.http import LoopLocalClient
 
 logger = logging.getLogger(__name__)
 
@@ -27,26 +28,18 @@ AI_CACHE_TTL_EMBEDDING = 86400  # 24 hours for embeddings (deterministic)
 _in_flight: Dict[str, "asyncio.Task[Any]"] = {}
 
 # Shared HTTPX client for connection reuse
-_shared_client: Optional[httpx.AsyncClient] = None
-_client_lock: asyncio.Lock = asyncio.Lock()
+_http = LoopLocalClient(lambda: httpx.AsyncClient(timeout=30.0))
 
 # Concurrency limiter for AI API calls (prevent rate limit overwhelm)
 _ai_semaphore = asyncio.Semaphore(5)
 
 
 async def _get_client() -> httpx.AsyncClient:
-    global _shared_client
-    async with _client_lock:
-        if _shared_client is None:
-            _shared_client = httpx.AsyncClient(timeout=30.0)
-    return _shared_client
+    return _http.get()
 
 
 async def close_client() -> None:
-    global _shared_client
-    if _shared_client is not None:
-        await _shared_client.aclose()
-        _shared_client = None
+    await _http.close()
 
 
 SYSTEM_PROMPTS = {
@@ -240,16 +233,23 @@ async def _cached_ai_call(
     stop=stop_after_attempt(2),
     wait=wait_exponential(multiplier=1, min=1, max=5),
 )
-async def _call_jina_embed(text: str) -> Optional[List[float]]:
-    """Call Jina AI embedding API, returns a vector or None on failure."""
+async def _call_jina_embed(text: str, task: Optional[str] = None) -> Optional[List[float]]:
+    """Call Jina AI embedding API, returns a vector or None on failure.
+
+    ``task`` selects Jina v3's task adapter: "retrieval.query" for what is
+    searched with (user profiles, search queries), "retrieval.passage" for
+    what is searched (issues).
+    """
     if not EMBEDDINGS_ENABLED:
         return None
 
-    payload = {
+    payload: Dict[str, Any] = {
         "model": settings.JINA_EMBED_MODEL,
         "input": [text],
         "dimensions": settings.JINA_EMBED_DIMS,
     }
+    if task:
+        payload["task"] = task
 
     async with _ai_semaphore:
         client = await _get_client()
@@ -273,7 +273,7 @@ async def _call_jina_embed(text: str) -> Optional[List[float]]:
         return embedding
 
 
-async def generate_embedding(text: str) -> Optional[List[float]]:
+async def generate_embedding(text: str, task: Optional[str] = None) -> Optional[List[float]]:
     """Generate an embedding vector for the given text using Jina AI.
 
     Falls back to None if Jina is unavailable — callers should use hash-based
@@ -282,19 +282,30 @@ async def generate_embedding(text: str) -> Optional[List[float]]:
     if not EMBEDDINGS_ENABLED or not text.strip():
         return None
 
-    cache_key = _cache_key("emb", hashlib.md5(text.strip().lower().encode()).hexdigest()[:16])
+    cache_key = _cache_key(
+        "emb",
+        f"{settings.JINA_EMBED_MODEL}:{settings.JINA_EMBED_DIMS}:{task or 'none'}",
+        hashlib.md5(text.strip().lower().encode()).hexdigest()[:16],
+    )
 
     result = await cache_get(cache_key)
     if result is not None:
         return result
 
     try:
-        vector = await _call_jina_embed(text)
+        vector = await _call_jina_embed(text, task=task)
+        if vector is not None and len(vector) != settings.JINA_EMBED_DIMS:
+            logger.error(
+                "Jina returned %d dims, expected %d; discarding",
+                len(vector),
+                settings.JINA_EMBED_DIMS,
+            )
+            return None
         if vector is not None:
             await cache_set(cache_key, vector, ttl=AI_CACHE_TTL_EMBEDDING)
         return vector
     except Exception as e:
-        logger.debug("Jina embed failed, caller should fall back: %s", e)
+        logger.warning("Jina embedding failed; the row will be re-embedded later: %s", e)
         return None
 
 
@@ -434,4 +445,3 @@ async def parse_query_with_ai(query: str) -> Optional[Dict[str, Any]]:
         return None
 
     return await _cached_ai_call(cache_key, AI_CACHE_TTL_QUERY, _execute)
-

@@ -138,7 +138,7 @@ class TestLiveMatching:
         queries = [c.args[0] for c in mock.call_args_list]
         assert queries and all("language:go" in q for q in queries)
         assert not any("topic:" in q for q in queries)
-        assert issues[0]["_repo"]["language"] == "go"
+        assert issues[0]["_repo"]["language"] == "Go"
         assert issues[0]["_repo"]["full_name"] == "octo/widgets"
 
     async def test_advanced_difficulty_excludes_live_results(self):

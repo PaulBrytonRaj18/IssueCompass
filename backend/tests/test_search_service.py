@@ -51,7 +51,10 @@ async def test_parse_query_technical_query():
 
 async def test_parse_query_docker():
     intent = await parse_natural_query("Docker compose deployment help wanted")
-    assert "docker" in intent.languages
+    # Docker is a skill, not a programming language (it used to be filtered
+    # as a repository language, which matched nothing).
+    assert "docker" in intent.skills
+    assert intent.languages == []
     assert "help_wanted" in intent.labels
 
 
@@ -65,6 +68,7 @@ def test_expand_query():
     intent = SearchIntent(
         keywords=["fix", "bug"],
         languages=["python"],
+        skills=["python"],
         difficulty="beginner",
     )
     expanded = expand_query(intent)

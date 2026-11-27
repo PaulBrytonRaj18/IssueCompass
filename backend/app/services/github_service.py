@@ -15,6 +15,8 @@ import httpx
 
 from app.core.cache import cache_get_with_stale
 from app.core.config import get_settings
+from app.core.http import LoopLocalClient
+from app.services import taxonomy
 
 logger = logging.getLogger(__name__)
 
@@ -27,7 +29,12 @@ HEADERS = {
 }
 
 # Shared HTTPX client for connection reuse
-_shared_client: Optional[httpx.AsyncClient] = None
+_http = LoopLocalClient(
+    lambda: httpx.AsyncClient(
+        timeout=15.0,
+        limits=httpx.Limits(max_keepalive_connections=5, max_connections=10),
+    )
+)
 # Remaining requests per GitHub rate-limit bucket ("core", "search", ...).
 # GitHub reports each bucket separately (X-RateLimit-Resource); authenticated
 # search allows only 30 requests/minute, so one shared counter would mix them up.
@@ -113,20 +120,11 @@ def repo_stub_from_issue(issue: Dict[str, Any], language: Optional[str] = None) 
 
 
 def _get_client() -> httpx.AsyncClient:
-    global _shared_client
-    if _shared_client is None:
-        _shared_client = httpx.AsyncClient(
-            timeout=15.0,
-            limits=httpx.Limits(max_keepalive_connections=5, max_connections=10),
-        )
-    return _shared_client
+    return _http.get()
 
 
 async def close_client() -> None:
-    global _shared_client
-    if _shared_client is not None:
-        await _shared_client.aclose()
-        _shared_client = None
+    await _http.close()
 
 
 async def _gh_request(method: str, url: str, **kwargs) -> httpx.Response:
@@ -295,7 +293,7 @@ async def search_issues_global(
     async def _fetch():
         query = f'label:"{label}" state:open is:issue'
         if language:
-            query += f" language:{language}"
+            query += f" {taxonomy.search_qualifier(language)}"
 
         resp = await _gh_request(
             "GET",
@@ -331,7 +329,7 @@ async def search_issues_free_text(
     async def _fetch():
         q = _with_is_issue(f"{query} state:open")
         if language:
-            q += f" language:{language}"
+            q += f" {taxonomy.search_qualifier(language)}"
 
         resp = await _gh_request(
             "GET",
@@ -361,7 +359,7 @@ async def search_trending_repos(
         since = (datetime.now(timezone.utc) - timedelta(days=30)).strftime("%Y-%m-%d")
         query = f"stars:>100 pushed:>{since} fork:false"
         if language:
-            query += f" language:{language}"
+            query += f" {taxonomy.search_qualifier(language)}"
 
         resp = await _gh_request(
             "GET",
@@ -420,8 +418,9 @@ async def fetch_live_issues_for_user(
     # (query, language the query is restricted to)
     queries: list[tuple[str, Optional[str]]] = []
     for lang in langs:
+        qualifier = taxonomy.search_qualifier(lang)
         for label in search_labels:
-            queries.append((f'label:"{label}" language:{lang} state:open is:issue', lang))
+            queries.append((f'label:"{label}" {qualifier} state:open is:issue', lang))
 
     # Topic queries can't be language-checked, so skip them when filtering by language.
     if not language and "good first issue" in search_labels:
@@ -453,7 +452,8 @@ async def fetch_live_issues_for_user(
                 if issue.get("pull_request"):
                     continue
                 issue = dict(issue)
-                issue["_repo"] = repo_stub_from_issue(issue, language=lang)
+                display = (taxonomy.github_language(lang) or lang) if lang else None
+                issue["_repo"] = repo_stub_from_issue(issue, language=display)
                 enriched.append(issue)
             return enriched
 
@@ -499,3 +499,230 @@ async def verify_oauth_token(access_token: str) -> Dict[str, Any]:
     if not isinstance(profile, dict) or "id" not in profile or "login" not in profile:
         raise GitHubAPIError(resp.status_code, "unexpected /user payload", url)
     return profile
+
+
+# ── Batched metadata (GraphQL first, REST fallback) ───────────────────────
+
+GRAPHQL_BATCH = 40
+TTL_REPO_META = 6 * 3600
+_REST_FALLBACK_CONCURRENCY = asyncio.Semaphore(5)
+
+_REPO_FIELDS = """
+  databaseId nameWithOwner description url stargazerCount forkCount isArchived
+  pushedAt primaryLanguage { name } repositoryTopics(first: 10) { nodes { topic { name } } }
+"""
+
+
+def _split_full_name(full_name: str) -> tuple[str, str]:
+    owner, name = full_name.split("/", 1)
+    return owner, name
+
+
+def _gql_str(value: str) -> str:
+    """GraphQL string literal (json.dumps escapes quotes and backslashes)."""
+    import json
+
+    return json.dumps(value)
+
+
+async def _graphql(query: str) -> Dict[str, Any]:
+    """POST a GraphQL query; returns ``data`` (partial data is fine)."""
+    url = settings.GITHUB_GRAPHQL_URL
+    resp = await _gh_request("POST", url, json={"query": query})
+    _raise_for_status(resp, url)
+    payload = resp.json()
+    if payload.get("data") is None:
+        message = "; ".join(e.get("message", "") for e in payload.get("errors") or [])
+        raise GitHubAPIError(resp.status_code, message or "no data", url)
+    return payload["data"]
+
+
+def _repo_meta_from_graphql(node: Dict[str, Any]) -> Dict[str, Any]:
+    full_name = node["nameWithOwner"]
+    return {
+        "github_id": node["databaseId"],
+        "full_name": full_name,
+        "name": full_name.split("/", 1)[1],
+        "owner_login": full_name.split("/", 1)[0],
+        "description": node.get("description"),
+        "html_url": node.get("url") or f"https://github.com/{full_name}",
+        "stars": node.get("stargazerCount") or 0,
+        "forks": node.get("forkCount") or 0,
+        "is_archived": bool(node.get("isArchived")),
+        "pushed_at": node.get("pushedAt"),
+        "primary_language": (node.get("primaryLanguage") or {}).get("name"),
+        "topics": [
+            n["topic"]["name"] for n in (node.get("repositoryTopics") or {}).get("nodes", [])
+        ],
+    }
+
+
+def _repo_meta_from_rest(data: Dict[str, Any]) -> Dict[str, Any]:
+    full_name = data["full_name"]
+    return {
+        "github_id": data["id"],
+        "full_name": full_name,
+        "name": data.get("name") or full_name.split("/", 1)[1],
+        "owner_login": (data.get("owner") or {}).get("login") or full_name.split("/", 1)[0],
+        "description": data.get("description"),
+        "html_url": data.get("html_url") or f"https://github.com/{full_name}",
+        "stars": data.get("stargazers_count") or 0,
+        "forks": data.get("forks_count") or 0,
+        "is_archived": bool(data.get("archived")),
+        "pushed_at": data.get("pushed_at"),
+        "primary_language": data.get("language"),
+        "topics": data.get("topics") or [],
+    }
+
+
+async def fetch_repository_rest(full_name: str) -> Optional[Dict[str, Any]]:
+    """One repository's metadata via REST (cached 6h); None if it doesn't exist."""
+    key = _cache_key("repo-meta", full_name.lower().replace("/", ":"))
+
+    async def _fetch():
+        url = f"{settings.GITHUB_API_BASE}/repos/{full_name}"
+        resp = await _gh_request("GET", url)
+        if resp.status_code in (404, 451):
+            return None
+        _raise_for_status(resp, url)
+        return _repo_meta_from_rest(resp.json())
+
+    return await _cached_fetch(key, TTL_REPO_META, _fetch)
+
+
+async def fetch_repositories(full_names: List[str]) -> Dict[str, Dict[str, Any]]:
+    """Metadata for many repositories, keyed by the requested full name.
+
+    Search results don't include repository data, so this fills in the real
+    GitHub id, stars, forks, topics, language and last push. One GraphQL
+    request per 40 repositories; falls back to (cached) REST per repository
+    if GraphQL is unavailable. Repositories that can't be fetched are missing
+    from the result.
+    """
+    names = [n for n in dict.fromkeys(full_names) if n and n.count("/") == 1]
+    result: Dict[str, Dict[str, Any]] = {}
+    failed: List[str] = []
+
+    for start in range(0, len(names), GRAPHQL_BATCH):
+        chunk = names[start : start + GRAPHQL_BATCH]
+        parts = []
+        for i, full_name in enumerate(chunk):
+            owner, name = _split_full_name(full_name)
+            parts.append(
+                f"r{i}: repository(owner: {_gql_str(owner)}, name: {_gql_str(name)}) {{{_REPO_FIELDS}}}"
+            )
+        try:
+            data = await _graphql("query {\n" + "\n".join(parts) + "\n}")
+        except Exception as exc:
+            logger.warning("GraphQL repository batch failed (%s); using REST", exc)
+            failed.extend(chunk)
+            continue
+        for i, full_name in enumerate(chunk):
+            node = data.get(f"r{i}")
+            if node:
+                result[full_name] = _repo_meta_from_graphql(node)
+
+    async def _rest(full_name: str):
+        async with _REST_FALLBACK_CONCURRENCY:
+            try:
+                meta = await fetch_repository_rest(full_name)
+            except Exception as exc:
+                logger.warning("Repository metadata for %s unavailable: %s", full_name, exc)
+                return
+            if meta:
+                result[full_name] = meta
+
+    await asyncio.gather(*[_rest(n) for n in failed])
+    return result
+
+
+def _issue_state_from_rest(data: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "state": data.get("state", "open"),
+        "comments": data.get("comments", 0),
+        "updated_at": data.get("updated_at"),
+        "labels": [lb["name"] for lb in data.get("labels", []) if isinstance(lb, dict)],
+    }
+
+
+async def fetch_issue_states(
+    refs: List[tuple[str, int]],
+) -> Dict[tuple[str, int], Optional[Dict[str, Any]]]:
+    """Current state of many issues: {(full_name, number): {...} or None}.
+
+    None means the issue (or its repository) no longer exists or is not
+    accessible — treat it as closed. Refs whose lookup failed for another
+    reason are absent, so the caller can retry them later.
+    """
+    by_repo: Dict[str, List[int]] = {}
+    for full_name, number in refs:
+        if full_name and full_name.count("/") == 1:
+            by_repo.setdefault(full_name, []).append(number)
+
+    result: Dict[tuple[str, int], Optional[Dict[str, Any]]] = {}
+    failed: List[tuple[str, int]] = []
+    repos = list(by_repo.items())
+
+    # Up to GRAPHQL_BATCH issues per request, grouped by repository.
+    batch: List[tuple[str, List[int]]] = []
+    batch_size = 0
+    batches: List[List[tuple[str, List[int]]]] = []
+    for full_name, numbers in repos:
+        for k in range(0, len(numbers), GRAPHQL_BATCH):
+            part = numbers[k : k + GRAPHQL_BATCH]
+            if batch_size + len(part) > GRAPHQL_BATCH and batch:
+                batches.append(batch)
+                batch, batch_size = [], 0
+            batch.append((full_name, part))
+            batch_size += len(part)
+    if batch:
+        batches.append(batch)
+
+    for group in batches:
+        parts = []
+        for ri, (full_name, numbers) in enumerate(group):
+            owner, name = _split_full_name(full_name)
+            fields = " ".join(
+                f"i{n}: issue(number: {int(n)}) {{ state updatedAt comments {{ totalCount }} "
+                f"labels(first: 20) {{ nodes {{ name }} }} }}"
+                for n in numbers
+            )
+            parts.append(
+                f"r{ri}: repository(owner: {_gql_str(owner)}, name: {_gql_str(name)}) {{ {fields} }}"
+            )
+        try:
+            data = await _graphql("query {\n" + "\n".join(parts) + "\n}")
+        except Exception as exc:
+            logger.warning("GraphQL issue batch failed (%s); using REST", exc)
+            failed.extend((fn, n) for fn, nums in group for n in nums)
+            continue
+        for ri, (full_name, numbers) in enumerate(group):
+            repo_node = data.get(f"r{ri}")
+            for n in numbers:
+                node = (repo_node or {}).get(f"i{n}")
+                if node is None:
+                    result[(full_name, n)] = None
+                    continue
+                result[(full_name, n)] = {
+                    "state": node["state"].lower(),
+                    "comments": (node.get("comments") or {}).get("totalCount", 0),
+                    "updated_at": node.get("updatedAt"),
+                    "labels": [lb["name"] for lb in (node.get("labels") or {}).get("nodes", [])],
+                }
+
+    async def _rest(ref: tuple[str, int]):
+        full_name, number = ref
+        async with _REST_FALLBACK_CONCURRENCY:
+            url = f"{settings.GITHUB_API_BASE}/repos/{full_name}/issues/{number}"
+            try:
+                resp = await _gh_request("GET", url)
+                if resp.status_code in (404, 410):
+                    result[ref] = None
+                    return
+                _raise_for_status(resp, url)
+                result[ref] = _issue_state_from_rest(resp.json())
+            except Exception as exc:
+                logger.warning("Issue %s#%s state unavailable: %s", full_name, number, exc)
+
+    await asyncio.gather(*[_rest(r) for r in failed])
+    return result

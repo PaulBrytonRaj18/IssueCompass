@@ -12,7 +12,15 @@ os.environ["GITHUB_TOKEN"] = "test_github_token"
 os.environ["OAUTH_GITHUB_CLIENT_ID"] = "test_client_id"
 os.environ["OAUTH_GITHUB_CLIENT_SECRET"] = "test_client_secret"
 os.environ["SECRET_KEY"] = "test_secret_key_not_default_0123456789abcdef"
-os.environ["DATABASE_URL"] = "postgresql://test_user:test_pass@localhost:59999/test_issuecompass"
+# Integration tests (tests/integration) run against a real PostgreSQL with
+# pgvector when INTEGRATION_DATABASE_URL is set; otherwise they are skipped and
+# the unit tests use an unreachable URL so nothing touches a real database.
+_INTEGRATION_DB = os.environ.get("INTEGRATION_DATABASE_URL", "")
+os.environ["DATABASE_URL"] = (
+    _INTEGRATION_DB or "postgresql://test_user:test_pass@localhost:59999/test_issuecompass"
+)
+if _INTEGRATION_DB:
+    os.environ.setdefault("DB_SSL_MODE", "disable")
 os.environ["AI_ENABLED"] = "false"
 os.environ["GROQ_API_KEY"] = ""
 os.environ["EMBEDDINGS_ENABLED"] = "false"

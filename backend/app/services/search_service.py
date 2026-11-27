@@ -1,7 +1,19 @@
+"""Natural-language issue search.
+
+A query is parsed into a ``SearchIntent`` (LLM when enabled, else the shared
+taxonomy), matched against indexed issues, topped up from GitHub search when
+the database has too few results, and ranked:
+
+    relevance = keyword match, blended with semantic similarity when the
+                query and the issue were embedded with the same model
+    final     = relevance                         (anonymous)
+              = 0.5 * relevance + 0.5 * fit       (signed in; fit is
+                scoring_service.score_issue, computed once)
+"""
+
 import logging
 import re
 from dataclasses import dataclass, field
-from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from sqlalchemy import and_, or_, select
@@ -9,7 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.utils import parse_dt
 from app.models.models import Issue, Repository, User
-from app.services import ai_service, matching_service, scoring_service, skill_service
+from app.services import ai_service, scoring_service, skill_service, taxonomy
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +39,7 @@ DIFFICULTY_TERMS = {
         "low hanging",
         "trivial",
         "newcomer",
+        "newcomers",
         "novice",
         "basic",
         "introductory",
@@ -46,108 +59,54 @@ DIFFICULTY_TERMS = {
     ],
 }
 
-LANGUAGE_ALIASES = {
-    "python": ["python", "py", "django", "flask", "fastapi"],
-    "javascript": ["javascript", "js", "ecmascript", "node", "nodejs", "express"],
-    "typescript": ["typescript", "ts", "type script", "deno", "bun"],
-    "react": ["react", "reactjs", "react.js", "jsx", "tsx"],
-    "rust": ["rust", "rs"],
-    "go": ["go", "golang"],
-    "ruby": ["ruby", "rb", "rails", "ruby on rails"],
-    "java": ["java", "spring", "spring boot", "kotlin"],
-    "cpp": ["c++", "cpp", "cplusplus"],
-    "c": ["c"],
-    "csharp": ["c#", "csharp", "c sharp", "dotnet", ".net"],
-    "swift": ["swift", "ios"],
-    "kotlin": ["kotlin", "kt", "android"],
-    "php": ["php", "laravel"],
-    "scala": ["scala"],
-    "r": ["r", "rstats"],
-    "docker": ["docker", "container", "dockerfile"],
-    "kubernetes": ["kubernetes", "k8s"],
-    "postgresql": ["postgresql", "postgres", "psql", "sql"],
-    "redis": ["redis"],
-    "mongodb": ["mongodb", "mongo", "nosql"],
-}
-
 LABEL_TERMS = {
     "good_first": ["good first issue", "good-first", "good first", "beginner friendly", "starter"],
     "help_wanted": ["help wanted", "help-wanted"],
 }
 
-CATEGORY_KEYWORDS = {
-    "frontend": [
-        "frontend",
-        "front-end",
-        "front end",
-        "ui",
-        "ux",
-        "css",
-        "html",
-        "web",
-        "react",
-        "vue",
-        "angular",
-        "svelte",
-    ],
-    "backend": [
-        "backend",
-        "back-end",
-        "back end",
-        "api",
-        "rest",
-        "server",
-        "fastapi",
-        "django",
-        "flask",
-        "express",
-        "spring",
-    ],
-    "database": [
-        "database",
-        "db",
-        "sql",
-        "nosql",
-        "postgres",
-        "mysql",
-        "redis",
-        "mongodb",
-        "cassandra",
-    ],
-    "devops": [
-        "devops",
-        "docker",
-        "kubernetes",
-        "ci",
-        "cd",
-        "deploy",
-        "cloud",
-        "aws",
-        "gcp",
-        "azure",
-        "terraform",
-    ],
-    "ai_ml": [
-        "ai",
-        "ml",
-        "machine learning",
-        "deep learning",
-        "nlp",
-        "data science",
-        "pytorch",
-        "tensorflow",
-        "llm",
-        "neural",
-    ],
-    "mobile": ["mobile", "android", "ios", "swift", "kotlin", "flutter", "react native"],
-    "systems": ["systems", "embedded", "firmware", "kernel", "driver", "low-level"],
+PERSONAL_WEIGHT = 0.5
+SEMANTIC_WEIGHT = 0.4
+
+_STOP_WORDS = {
+    "the",
+    "and",
+    "for",
+    "with",
+    "that",
+    "this",
+    "issue",
+    "issues",
+    "want",
+    "looking",
+    "find",
+    "some",
+    "any",
+    "can",
+    "into",
+    "from",
+    "tasks",
+    "task",
+    "work",
+    "projects",
+    "project",
+    "help",
+    "wanted",
+    "good",
+    "first",
+    "level",
+    "development",
+    "stack",
+    "full",
 }
 
 
 @dataclass
 class SearchIntent:
     keywords: List[str] = field(default_factory=list)
+    # Programming languages (canonical taxonomy names); used to filter repos.
     languages: List[str] = field(default_factory=list)
+    # Every technology mentioned, languages included.
+    skills: List[str] = field(default_factory=list)
     difficulty: Optional[str] = None
     labels: List[str] = field(default_factory=list)
     topics: List[str] = field(default_factory=list)
@@ -160,6 +119,7 @@ class SearchIntent:
             [
                 self.keywords,
                 self.languages,
+                self.skills,
                 self.difficulty,
                 self.labels,
                 self.topics,
@@ -168,79 +128,92 @@ class SearchIntent:
         )
 
 
+def _contains_phrase(text: str, phrase: str) -> bool:
+    return re.search(rf"(?<![\w-]){re.escape(phrase)}(?![\w-])", text) is not None
+
+
+def _apply_skills(intent: SearchIntent, skills: List[str]) -> None:
+    for name in skills:
+        if name not in intent.skills:
+            intent.skills.append(name)
+    for lang in taxonomy.languages_for(intent.skills):
+        if lang not in intent.languages:
+            intent.languages.append(lang)
+    for cat in taxonomy.categories_for(intent.skills):
+        if cat not in intent.categories:
+            intent.categories.append(cat)
+
+
 async def parse_natural_query(query: str) -> SearchIntent:
     query_lower = query.lower().strip()
     intent = SearchIntent(raw_query=query)
+    if not query_lower:
+        return intent
 
     if ai_service.AI_ENABLED:
         try:
-            ai_result = await ai_service.parse_query_with_ai(query)
-            if ai_result:
-                intent.languages = ai_result.get("languages", [])
-                intent.difficulty = ai_result.get("difficulty") or None
-                intent.labels = ai_result.get("labels", [])
-                intent.keywords = ai_result.get("keywords", [])[:10]
-                cats = ai_result.get("categories", [])
-                if isinstance(cats, list):
-                    intent.categories = cats
-                return intent
-        except Exception as e:
-            logger.debug("AI query parsing failed, falling back to regex: %s", e)
+            ai = await ai_service.parse_query_with_ai(query)
+        except Exception as exc:
+            logger.warning("AI query parsing failed, using taxonomy: %s", exc)
+            ai = None
+        if ai:
+            terms = [
+                t
+                for t in (ai.get("languages") or []) + (ai.get("keywords") or [])
+                if isinstance(t, str)
+            ]
+            _apply_skills(intent, sorted({c for c in (taxonomy.canonical(t) for t in terms) if c}))
+            if ai.get("difficulty") in DIFFICULTY_TERMS:
+                intent.difficulty = ai["difficulty"]
+            for label in ai.get("labels") or []:
+                low = str(label).lower()
+                if "first" in low and "good_first" not in intent.labels:
+                    intent.labels.append("good_first")
+                elif "help" in low and "help_wanted" not in intent.labels:
+                    intent.labels.append("help_wanted")
+            for cat in ai.get("categories") or []:
+                if cat in taxonomy.CATEGORIES and cat not in intent.categories:
+                    intent.categories.append(cat)
+            intent.keywords = [
+                k.lower()
+                for k in (ai.get("keywords") or [])
+                if isinstance(k, str) and not taxonomy.canonical(k)
+            ][:10]
+            return intent
 
-    # 1. Detect difficulty
     for level, terms in DIFFICULTY_TERMS.items():
-        for term in terms:
-            if term in query_lower:
-                intent.difficulty = level
-                break
+        if any(_contains_phrase(query_lower, t) for t in terms):
+            intent.difficulty = level
+            break
 
-    # 2. Detect languages and technologies
-    matched_langs = set()
-    for canon, aliases in LANGUAGE_ALIASES.items():
-        for alias in aliases:
-            if re.search(rf"\b{re.escape(alias)}\b", query_lower):
-                matched_langs.add(canon)
-                break
-    intent.languages = list(matched_langs)
-
-    # 3. Detect labels
     for canon, terms in LABEL_TERMS.items():
-        for term in terms:
-            if term in query_lower:
-                intent.labels.append(canon)
-                break
+        if any(_contains_phrase(query_lower, t) for t in terms):
+            intent.labels.append(canon)
 
-    # 4. Detect categories
-    for cat, keywords in CATEGORY_KEYWORDS.items():
-        for kw in keywords:
-            if re.search(rf"\b{re.escape(kw)}\b", query_lower):
-                intent.categories.append(cat)
-                break
+    # People type technology words into a search box, so "go" counts here.
+    skills = taxonomy.extract_skills(query_lower, allow_ambiguous=True)
+    _apply_skills(intent, skills)
 
-    # 5. Extract remaining keywords (remove matched terms)
-    matched_phrases = set()
-    for aliases in LANGUAGE_ALIASES.values():
-        matched_phrases.update(aliases)
-    for terms in DIFFICULTY_TERMS.values():
-        matched_phrases.update(terms)
-    for terms in LABEL_TERMS.values():
-        matched_phrases.update(terms)
-    for keywords in CATEGORY_KEYWORDS.values():
-        matched_phrases.update(keywords)
+    consumed = set()
+    for name in skills:
+        skill = taxonomy.get(name)
+        if skill:
+            for alias in (skill.name, *skill.aliases, *skill.ambiguous):
+                consumed.update(taxonomy.tokenize(alias))
+    for terms in list(DIFFICULTY_TERMS.values()) + list(LABEL_TERMS.values()):
+        for t in terms:
+            consumed.update(taxonomy.tokenize(t))
 
-    words = re.findall(r"\b[a-zA-Z][a-zA-Z0-9+#.-]{1,}\b", query_lower)
-    remaining = [w for w in words if w not in matched_phrases and len(w) > 2]
-    intent.keywords = remaining[:10]
-
+    words = re.findall(r"\b[a-z][a-z0-9+#.-]{2,}\b", query_lower)
+    intent.keywords = [w for w in words if w not in consumed and w not in _STOP_WORDS][:10]
     return intent
 
 
 def expand_query(intent: SearchIntent) -> str:
     terms = list(intent.keywords)
-    for lang in intent.languages:
-        canon = lang
-        if canon not in terms:
-            terms.append(canon)
+    for skill in intent.skills:
+        if skill not in terms:
+            terms.append(skill)
     if intent.difficulty:
         terms.insert(0, intent.difficulty)
     return " ".join(terms)
@@ -260,308 +233,225 @@ async def smart_search(
     intent = await parse_natural_query(query)
 
     if language_filter:
-        intent.languages.append(language_filter)
-    if label_filter:
+        lang = taxonomy.canonical(language_filter) or language_filter.lower()
+        intent.languages = [lang]
+    if label_filter and label_filter not in intent.labels:
         intent.labels.append(label_filter)
     if difficulty:
         intent.difficulty = difficulty
 
-    results = await _db_search(
-        db=db,
-        intent=intent,
-        limit=limit + offset * 2,
-    )
+    results = await _db_search(db=db, intent=intent, limit=max(limit + offset, 50))
+    if len(results) < limit + offset:
+        results.extend(await _github_fallback(query, intent))
 
-    if len(results) < limit:
-        github_results = await _github_fallback(query, intent)
-        results.extend(github_results)
+    if use_semantic and results:
+        await _apply_semantic_relevance(results, intent)
 
-    if use_semantic and user is not None and user.skill_vector is not None and results:
-        results = await _apply_semantic_scoring(results, intent)
-
-    if user and user.skill_json:
-        results = re_rank_results(results, user)
+    for r in results:
+        r["relevance"] = r["match_score"]
+        if user is not None and user.skill_json:
+            fit = scoring_service.score_issue(
+                user.skill_json,
+                r["issue"],
+                r["repository"],
+                user.skill_vector,
+                user.embedding_model,
+            )
+            r["match_score"] = round(
+                (1 - PERSONAL_WEIGHT) * r["relevance"] + PERSONAL_WEIGHT * fit.total, 4
+            )
+            r["matching_skills"] = fit.matched_skills
+            r["why_matched"] = f"{r['why_matched']}; {fit.explanation}"
 
     results.sort(key=lambda x: x["match_score"], reverse=True)
     return results[offset : offset + limit], intent
 
 
+def _language_condition(intent: SearchIntent):
+    names = [taxonomy.github_language(lang) or lang for lang in intent.languages]
+    return or_(*[Repository.primary_language.ilike(n) for n in names])
+
+
 async def _db_search(
-    db: AsyncSession,
-    intent: SearchIntent,
-    limit: int = 100,
+    db: AsyncSession, intent: SearchIntent, limit: int = 100
 ) -> List[Dict[str, Any]]:
     conditions = [Issue.state == "open"]
 
     if intent.languages:
-        lang_conditions = [Repository.primary_language.ilike(lang) for lang in intent.languages]
-        conditions.append(or_(*lang_conditions))
+        conditions.append(_language_condition(intent))
 
-    if intent.difficulty:
-        if intent.difficulty == "beginner":
-            conditions.append(
-                or_(
-                    Issue.complexity_score < 0.35,
-                    Issue.is_good_first_issue.is_(True),
-                )
-            )
-        elif intent.difficulty == "advanced":
-            conditions.append(Issue.complexity_score > 0.65)
+    if intent.difficulty == "beginner":
+        conditions.append(or_(Issue.complexity_score < 0.35, Issue.is_good_first_issue.is_(True)))
+    elif intent.difficulty == "advanced":
+        conditions.append(Issue.complexity_score > 0.65)
 
     if "good_first" in intent.labels:
         conditions.append(Issue.is_good_first_issue.is_(True))
     if "help_wanted" in intent.labels:
         conditions.append(Issue.is_help_wanted.is_(True))
 
-    keyword_conditions = []
-    for kw in intent.keywords:
-        pattern = f"%{kw}%"
-        keyword_conditions.append(
-            or_(
-                Issue.title.ilike(pattern),
-                Issue.body.ilike(pattern),
-            )
-        )
+    # Non-language skills and keywords must appear in the title or body.
+    text_terms = [s for s in intent.skills if not taxonomy.is_language(s)] + intent.keywords
+    keyword_conditions = [
+        or_(Issue.title.ilike(f"%{kw}%"), Issue.body.ilike(f"%{kw}%")) for kw in text_terms
+    ]
     if keyword_conditions:
         conditions.append(or_(*keyword_conditions))
 
-    query_stmt = (
+    stmt = (
         select(Issue, Repository)
         .join(Repository, Issue.repository_id == Repository.id)
         .where(and_(*conditions))
         .order_by(Issue.updated_at.desc().nullslast())
         .limit(limit)
     )
-
-    result = await db.execute(query_stmt)
-    rows = result.fetchall()
+    rows = (await db.execute(stmt)).fetchall()
 
     scored = []
     for issue, repo in rows:
-        issue_skills = issue.required_skills or {}
-        keyword_match = _keyword_relevance_score(issue, intent)
-
+        relevance = _keyword_relevance_score(issue, intent)
         scored.append(
             {
                 "issue": issue,
                 "repository": repo,
-                "match_score": round(keyword_match, 4),
-                "matching_skills": matching_service.find_matching_skills({}, issue_skills),
-                "why_matched": _generate_why(intent, keyword_match),
+                "match_score": round(relevance, 4),
+                "matching_skills": sorted(scoring_service.issue_skills(issue) & set(intent.skills))[
+                    :5
+                ],
+                "why_matched": _generate_why(intent),
             }
         )
-
     return scored
 
 
 async def _github_fallback(
-    query: str,
-    intent: SearchIntent,
-    per_page: int = 30,
+    query: str, intent: SearchIntent, per_page: int = 30
 ) -> List[Dict[str, Any]]:
     from app.services import github_service
 
+    q = (
+        " ".join(intent.keywords + [s for s in intent.skills if not taxonomy.is_language(s)])
+        or query
+    )
+    language = intent.languages[0] if intent.languages else None
+    if language:
+        q = f"{q} {taxonomy.search_qualifier(language)}"
+    if "good_first" in intent.labels:
+        q += ' label:"good first issue"'
+    if "help_wanted" in intent.labels:
+        q += ' label:"help wanted"'
+
     try:
-        results = await github_service.search_issues_free_text(query=query, per_page=per_page)
-        items = results.get("items", [])
-        parsed = []
-        for item in items:
-            repo_data = github_service.repo_stub_from_issue(item)
-            full_name = repo_data.get("full_name", "")
-            parsed.append(
-                {
-                    "issue": Issue(
-                        id=None,
-                        github_id=item["id"],
-                        number=item["number"],
-                        title=item.get("title", ""),
-                        body=(item.get("body") or "")[:2000],
-                        html_url=item["html_url"],
-                        state="open",
-                        labels=[lb["name"] for lb in item.get("labels", [])],
-                        is_good_first_issue=any(
-                            "good first" in (lb.get("name", "") or "").lower()
-                            for lb in item.get("labels", [])
-                        ),
-                        is_help_wanted=any(
-                            "help wanted" in (lb.get("name", "") or "").lower()
-                            for lb in item.get("labels", [])
-                        ),
-                        comments=item.get("comments") or 0,
-                        created_at=parse_dt(item.get("created_at")),
-                        updated_at=parse_dt(item.get("updated_at")),
-                        complexity_score=0.5,
-                        repository_id=None,
-                    ),
-                    "repository": Repository(
-                        id=None,
-                        full_name=full_name,
-                        name=repo_data.get("name", ""),
-                        owner_login=full_name.split("/")[0] if full_name else "",
-                        html_url=repo_data.get("html_url", ""),
-                        # Unsaved ORM objects don't get column defaults, and
-                        # the scorers compare these numerically.
-                        stars=repo_data.get("stargazers_count") or 0,
-                        forks=repo_data.get("forks_count") or 0,
-                        is_archived=False,
-                        last_indexed=None,
-                        primary_language=repo_data.get("language"),
-                        description=repo_data.get("description"),
-                    ),
-                    "match_score": 0.5,
-                    "matching_skills": [],
-                    "why_matched": f"GitHub result for: {intent.raw_query or query}",
-                }
-            )
-        return parsed
-    except Exception as e:
-        logger.warning("GitHub fallback search failed: %s", e)
+        results = await github_service.search_issues_free_text(query=q, per_page=per_page)
+    except Exception as exc:
+        logger.warning("GitHub fallback search failed: %s", exc)
         return []
+
+    parsed = []
+    for item in results.get("items", []):
+        if item.get("pull_request"):
+            continue
+        repo_data = github_service.repo_stub_from_issue(
+            item, language=taxonomy.github_language(language) if language else None
+        )
+        full_name = repo_data.get("full_name", "")
+        labels = [lb["name"] for lb in item.get("labels", [])]
+        lowered = [lb.lower() for lb in labels]
+        issue = Issue(
+            id=None,
+            github_id=item["id"],
+            number=item["number"],
+            title=item.get("title", ""),
+            body=(item.get("body") or "")[:2000],
+            html_url=item["html_url"],
+            state="open",
+            labels=labels,
+            is_good_first_issue=any("good first" in lb for lb in lowered),
+            is_help_wanted=any("help wanted" in lb for lb in lowered),
+            comments=item.get("comments") or 0,
+            created_at=parse_dt(item.get("created_at")),
+            updated_at=parse_dt(item.get("updated_at")),
+            complexity_score=0.5,
+            repository_id=None,
+        )
+        repo = Repository(
+            id=None,
+            full_name=full_name,
+            name=repo_data.get("name", ""),
+            owner_login=full_name.split("/")[0] if full_name else "",
+            html_url=repo_data.get("html_url", ""),
+            # Search results carry no repository metadata: leave it unknown
+            # (None) so scoring doesn't treat it as zero stars.
+            stars=None,
+            forks=None,
+            is_archived=False,
+            last_indexed=None,
+            primary_language=repo_data.get("language"),
+            description=repo_data.get("description"),
+        )
+        relevance = _keyword_relevance_score(issue, intent)
+        parsed.append(
+            {
+                "issue": issue,
+                "repository": repo,
+                "match_score": round(max(relevance, 0.3), 4),
+                "matching_skills": [],
+                "why_matched": f"GitHub result for: {intent.raw_query or query}",
+            }
+        )
+    return parsed
 
 
 def _keyword_relevance_score(issue: Issue, intent: SearchIntent) -> float:
-    text = f"{issue.title or ''} {issue.body or ''}".lower()
-    label_text = " ".join(issue.labels or []).lower()
-    combined = f"{text} {label_text}"
+    text = f"{issue.title or ''} {issue.body or ''} {' '.join(issue.labels or [])}".lower()
+    issue_skill_names = set(taxonomy.extract_skills(text, allow_ambiguous=True))
 
     score = 0.0
-    total_weight = 0.0
-
+    total = 0.0
     for kw in intent.keywords:
-        if kw in combined:
+        total += 1.0
+        if _contains_phrase(text, kw):
             score += 1.0
-        total_weight += 1.0
-
-    for lang in intent.languages:
-        if lang in combined:
+    for skill in intent.skills:
+        total += 1.5
+        if skill in issue_skill_names:
             score += 1.5
-        total_weight += 1.5
-
-    if intent.difficulty and intent.difficulty in combined:
-        score += 0.5
-    total_weight += 0.5 if intent.difficulty else 0
-
-    return score / total_weight if total_weight > 0 else 0.3
+    if intent.difficulty:
+        total += 0.5
+        if _contains_phrase(text, intent.difficulty):
+            score += 0.5
+    return score / total if total > 0 else 0.3
 
 
-async def _apply_semantic_scoring(
-    results: List[Dict[str, Any]],
-    intent: SearchIntent,
-) -> List[Dict[str, Any]]:
-    query_vector = await _intent_to_vector(intent)
-
+async def _apply_semantic_relevance(results: List[Dict[str, Any]], intent: SearchIntent) -> None:
+    query_vector, query_model = await skill_service.query_to_vector(
+        expand_query(intent) or intent.raw_query
+    )
+    if query_vector is None:
+        return
     for r in results:
         issue = r["issue"]
-        if issue.skill_vector is not None and query_vector is not None:
-            vec_sim = matching_service.cosine_similarity(query_vector, issue.skill_vector)
-            r["match_score"] = round(r["match_score"] * 0.6 + vec_sim * 0.4, 4)
-            if vec_sim > 0.5:
-                r["why_matched"] = f"Semantic match (similarity: {vec_sim:.2f})"
-
-    return results
-
-
-async def _intent_to_vector(intent: SearchIntent) -> List[float]:
-    title = expand_query(intent)
-    body = " ".join(
-        intent.keywords
-        + intent.languages
-        + ([intent.difficulty] if intent.difficulty else [])
-        + intent.categories
-    )
-    labels = list(set(intent.labels))
-    return await skill_service.issue_text_to_vector(title, body, labels)
-
-
-def _ensure_orm_compat(obj: Any, defaults: dict | None = None) -> Any:
-    """
-    Ensure an object supports attribute access for the scoring pipeline.
-
-    When ``obj`` is a dict (e.g. a live-issue match), convert it to a
-    lightweight object with attribute access so it can be consumed by
-    ``scoring_service`` functions that expect ORM instances.  ORM instances
-    are returned unchanged.
-    """
-    if not isinstance(obj, dict):
-        return obj
-
-    fields = dict(defaults or {})
-    for k, v in obj.items():
-        if k in ("created_at", "updated_at") and isinstance(v, str):
-            try:
-                v = datetime.fromisoformat(v.replace("Z", "+00:00"))
-            except (ValueError, TypeError):
-                v = None
-        fields[k] = v
-
-    return type("_CompatObj", (), fields)()
-
-
-def re_rank_results(
-    results: List[Dict[str, Any]],
-    user: User,
-) -> List[Dict[str, Any]]:
-    user_skills = user.skill_json or {}
-    user_vector = user.skill_vector
-
-    for r in results:
-        issue = _ensure_orm_compat(r["issue"], {"skill_vector": None})
-        repo = _ensure_orm_compat(
-            r["repository"],
-            {"is_archived": False, "last_indexed": None, "forks": 0},
+        sim = scoring_service.semantic_factor(
+            query_vector,
+            query_model,
+            getattr(issue, "skill_vector", None),
+            getattr(issue, "embedding_model", None),
+        )
+        if sim is None:
+            continue
+        r["match_score"] = round(
+            (1 - SEMANTIC_WEIGHT) * r["match_score"] + SEMANTIC_WEIGHT * sim, 4
         )
 
-        if user_vector is not None and issue.skill_vector is not None:
-            skill_sim = matching_service.cosine_similarity(user_vector, issue.skill_vector)
-        else:
-            skill_sim = 0.0
 
-        repo_activity = scoring_service.compute_repo_activity_score(repo)
-        freshness = scoring_service.compute_freshness_score(issue)
-        issue_skills = issue.required_skills or {}
-        interest_match = scoring_service.compute_interest_match(user_skills, issue_skills)
-        popularity = scoring_service.compute_popularity_score(issue, repo)
-
-        personal_score = scoring_service.compute_final_score(
-            skill_similarity=skill_sim,
-            repo_activity=repo_activity,
-            freshness=freshness,
-            interest_match=interest_match,
-            popularity=popularity,
-        )
-
-        original = r.get("match_score", 0.5)
-        r["match_score"] = round(original * 0.4 + personal_score * 0.6, 4)
-
-        matching_skills = matching_service.find_matching_skills(user_skills, issue_skills)
-        r["matching_skills"] = matching_skills
-        r["why_matched"] = scoring_service.safe_explain_score(
-            skill_similarity=skill_sim,
-            repo_activity=repo_activity,
-            freshness=freshness,
-            interest_match=interest_match,
-            popularity=popularity,
-            matching_skills=matching_skills,
-            fallback_score=r.get("match_score", 0.5),
-            issue_id=getattr(issue, "github_id", None),
-        )
-
-    return results
-
-
-def _generate_why(
-    intent: SearchIntent,
-    score: float,
-) -> str:
+def _generate_why(intent: SearchIntent) -> str:
     parts = []
-    if intent.languages:
-        parts.append(f"matches {', '.join(intent.languages[:3])}")
+    if intent.skills:
+        parts.append(f"matches {', '.join(intent.skills[:3])}")
     if intent.difficulty:
         parts.append(f"{intent.difficulty} level")
     if intent.labels:
         parts.append(intent.labels[0].replace("_", " "))
     if intent.keywords:
         parts.append(f"keyword: {', '.join(intent.keywords[:3])}")
-    if parts:
-        return "Found: " + ", ".join(parts)
-    return "Matched your search query"
+    return "Found: " + ", ".join(parts) if parts else "Matched your search query"

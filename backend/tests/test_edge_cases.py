@@ -1,6 +1,6 @@
 """Edge-case and boundary-value tests for all backend services."""
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -63,166 +63,22 @@ def _make_issue(**kwargs):
 
 
 class TestScoringEdgeCases:
-    """Boundary and edge-case tests for scoring functions."""
+    """Boundary cases for the single scoring pass."""
 
-    def test_repo_activity_max_score(self):
-        """Max achievable: 0.5 base + 0.2 stars + 0.15 recent + 0.1 forks = 0.95"""
-        repo = _make_repo(stars=1_000_000, forks=100_000, last_indexed=datetime.now(timezone.utc))
-        assert scoring_service.compute_repo_activity_score(repo) == 0.95
-
-    def test_repo_activity_min_score(self):
-        repo = _make_repo(stars=0, forks=0, last_indexed=None)
-        assert scoring_service.compute_repo_activity_score(repo) == 0.5
-
-    def test_freshness_very_old_issue(self):
-        issue = _make_issue(created_at=datetime.now(timezone.utc) - timedelta(days=1000))
-        assert scoring_service.compute_freshness_score(issue) == 0.2
-
-    def test_freshness_score_accepts_naive_datetime(self):
-        issue = _make_issue(created_at=datetime.utcnow() - timedelta(days=1))
-        assert scoring_service.compute_freshness_score(issue) == 1.0
-
-    def test_repo_activity_score_accepts_naive_datetime(self):
-        repo = _make_repo(last_indexed=datetime.utcnow() - timedelta(days=1))
-        assert scoring_service.compute_repo_activity_score(repo) == 0.65
-
-    def test_freshness_edge_boundaries(self):
-        """Test the exact boundary values (7, 30, 90 days)."""
-        now = datetime.now(timezone.utc)
-        assert (
-            scoring_service.compute_freshness_score(_make_issue(created_at=now - timedelta(days=7)))
-            == 0.8
+    def test_score_issue_with_mock_rows(self):
+        repo = _make_repo(pushed_at=datetime.now(timezone.utc))
+        issue = _make_issue(
+            updated_at=None, skill_vector=None, embedding_model=None, complexity_score=0.5
         )
-        assert (
-            scoring_service.compute_freshness_score(
-                _make_issue(created_at=now - timedelta(days=30))
-            )
-            == 0.5
-        )
-        assert (
-            scoring_service.compute_freshness_score(
-                _make_issue(created_at=now - timedelta(days=90))
-            )
-            == 0.2
-        )
+        result = scoring_service.score_issue({"languages": {"python": 1.0}}, issue, repo)
+        assert 0.0 <= result.total <= 1.0
 
-    def test_popularity_max_score(self):
-        """Max achievable: 0.3 (comments>20) + 0.4 (stars>10k) + 0.2 (forks>1k) = 0.9"""
-        issue = _make_issue(comments=100)
-        repo = _make_repo(stars=100_000, forks=10_000)
-        assert scoring_service.compute_popularity_score(issue, repo) == pytest.approx(0.9)
+    def test_malformed_dates_are_unknown(self):
+        assert scoring_service.freshness_factor({"updated_at": "not-a-date"}) is None
 
-    def test_popularity_star_boundaries(self):
-        issue = _make_issue(comments=0)
-        assert (
-            scoring_service.compute_popularity_score(issue, _make_repo(stars=10_001, forks=0))
-            == 0.4
-        )  # >10000
-        assert (
-            scoring_service.compute_popularity_score(issue, _make_repo(stars=10_000, forks=0))
-            == 0.3
-        )  # >1000
-        assert (
-            scoring_service.compute_popularity_score(issue, _make_repo(stars=1_001, forks=0)) == 0.3
-        )  # >1000
-        assert (
-            scoring_service.compute_popularity_score(issue, _make_repo(stars=1_000, forks=0)) == 0.2
-        )  # >100
-        assert (
-            scoring_service.compute_popularity_score(issue, _make_repo(stars=101, forks=0)) == 0.2
-        )  # >100
-        assert (
-            scoring_service.compute_popularity_score(issue, _make_repo(stars=100, forks=0)) == 0.1
-        )  # >10
-        assert (
-            scoring_service.compute_popularity_score(issue, _make_repo(stars=11, forks=0)) == 0.1
-        )  # >10
-        assert (
-            scoring_service.compute_popularity_score(issue, _make_repo(stars=10, forks=0)) == 0.0
-        )  # none
-        assert (
-            scoring_service.compute_popularity_score(issue, _make_repo(stars=0, forks=0)) == 0.0
-        )  # none
-
-    def test_interest_match_empty_issue_skills(self):
-        user = {"languages": {"python": 0.8}, "topics": ["web"], "categories": {}, "top_skills": []}
-        assert scoring_service.compute_interest_match(user, {}) == 0.3
-
-    def test_final_score_extreme_values(self):
-        """Final score is currently not clamped — weights * extreme inputs can exceed 1.0 or go negative."""
-        raw = scoring_service.compute_final_score(2.0, 2.0, 2.0, 2.0, 2.0)
-        assert raw > 1.0  # weights sum to 1.0, so 2.0 * 1.0 = 2.0
-        raw2 = scoring_service.compute_final_score(-1.0, -1.0, -1.0, -1.0, -1.0)
-        assert raw2 < 0.0
-
-    def test_final_score_preserves_weight_distribution(self):
-        """Weights should sum to 1.0."""
-        total = sum(scoring_service.SCORE_WEIGHTS.values())
-        assert abs(total - 1.0) < 0.001, f"Weights sum to {total}, expected 1.0"
-
-    def test_safe_explain_score_none_values(self):
-        """safe_explain_score should handle all-None inputs without crashing."""
-        result = scoring_service.safe_explain_score(None, None, None, None, None, None)
-        assert isinstance(result, str)
-        assert len(result) > 0
-
-    def test_safe_explain_score_catches_exception(self):
-        """Should return fallback even if explain_score raises."""
-        with patch("app.services.scoring_service.explain_score", side_effect=ValueError("boom")):
-            result = scoring_service.safe_explain_score(0.5, 0.5, 0.5, 0.5, 0.5, ["x"])
-            assert "Matched" in result
-
-    def test_explain_score_empty_matching_skills(self):
-        result = scoring_service.explain_score(0.3, 0.0, 0.1, 0.0, 0.0, [])
-        assert "Partial match" in result
-
-    def test_score_live_issue_no_repo_language(self):
-        """Should not crash when repo has no language field."""
-        score = scoring_service.score_live_issue(
-            {"languages": {"python": 0.8}},
-            {"title": "fix", "labels": [], "comments": 0},
-            {"language": None, "topics": [], "stargazers_count": 0, "forks_count": 0},
-        )
-        assert 0.0 <= score <= 1.0
-
-    def test_score_live_issue_malformed_dates(self):
-        """Should handle invalid date strings gracefully."""
-        score = scoring_service.score_live_issue(
-            {"languages": {}},
-            {"title": "x", "labels": [], "comments": 0, "updated_at": "not-a-date"},
-            {"language": "python", "topics": [], "stargazers_count": 0, "forks_count": 0},
-        )
-        assert 0.0 <= score <= 1.0
-
-    def test_score_live_issue_max_values(self):
-        """All max inputs should produce a very high score."""
-        score = scoring_service.score_live_issue(
-            {"languages": {"python": 1.0, "go": 1.0}, "topics": ["api", "web", "cli"]},
-            {
-                "title": "x",
-                "labels": [{"name": "good first issue"}, {"name": "help wanted"}],
-                "comments": 100,
-                "updated_at": datetime.now(timezone.utc).isoformat(),
-            },
-            {
-                "language": "Python",
-                "topics": ["api", "web", "cli"],
-                "stargazers_count": 100_000,
-                "forks_count": 10_000,
-            },
-        )
-        assert score >= 0.90, f"Expected high score for max inputs, got {score}"
-
-    def test_build_live_issue_explanation_missing_fields(self):
-        """Should not crash when repo dict has missing keys."""
-        result = scoring_service.build_live_issue_explanation(
-            {"languages": {"python": 0.5}},
-            {"title": "x", "labels": [], "comments": 0},
-            {},
-            0.5,
-        )
-        assert isinstance(result, str)
-        assert "match" in result.lower()
+    def test_explanation_without_skills(self):
+        result = scoring_service.score_issue({}, {"title": "x", "labels": []}, {})
+        assert result.explanation.startswith("Partial match")
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -282,11 +138,9 @@ class TestMatchingEdgeCases:
                 "topics": [],
                 "archived": False,
             },
-            {"languages": {}},
-            0.5,
         )
         assert d["issue"]["is_good_first_issue"] is False
-        assert len(d["matching_skills"]) == 0
+        assert d["repository"]["primary_language"] == "Go"
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -372,15 +226,16 @@ class TestSkillEdgeCases:
             "total_repos": 0,
             "total_stars_received": 0,
         }
-        vec = await skill_fingerprint_to_vector(fp)
+        vec, model = await skill_fingerprint_to_vector(fp)
         assert len(vec) == 128
+        assert model == "hash-v2"
 
     async def test_issue_text_to_vector_empty_input(self):
-        vec = await issue_text_to_vector("", "", [])
+        vec, _ = await issue_text_to_vector("", "", [])
         assert len(vec) == 128
 
     async def test_issue_text_to_vector_none_input(self):
-        vec = await issue_text_to_vector(None, None, None)
+        vec, _ = await issue_text_to_vector(None, None, None)
         assert len(vec) == 128
 
     async def test_extract_required_skills_minimal(self):

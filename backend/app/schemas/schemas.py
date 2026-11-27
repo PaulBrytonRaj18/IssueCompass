@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 # ─── Auth Schemas ────────────────────────────────────────────
 
@@ -68,6 +68,12 @@ class RepositoryPublic(BaseModel):
     topics: Optional[List[str]] = None
 
     model_config = ConfigDict(from_attributes=True)
+
+    @field_validator("stars", mode="before")
+    @classmethod
+    def _unknown_stars_as_zero(cls, v):
+        # Repositories seen only in search results have no star count (None).
+        return v or 0
 
 
 # ─── Issue Schemas ───────────────────────────────────────────

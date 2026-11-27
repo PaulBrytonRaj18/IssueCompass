@@ -395,6 +395,7 @@ async def smart_search_issues(
         intent={
             "keywords": intent.keywords,
             "languages": intent.languages,
+            "skills": intent.skills,
             "difficulty": intent.difficulty,
             "labels": intent.labels,
             "categories": intent.categories,

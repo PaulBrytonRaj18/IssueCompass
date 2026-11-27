@@ -89,9 +89,16 @@ class Settings(BaseSettings):
     WORKER_CRON_INDEX_INTERVAL: int = 3600
     WORKER_CRON_SEARCH_CHECK_INTERVAL: int = 1800
 
-    # Matching
-    MATCH_SCORE_THRESHOLD: float = 0.3
-    MAX_MATCHES_PER_USER: int = 50
+    # Ranking weights (see app/services/scoring_service.py). Relative values
+    # matter; they don't need to sum to 1.
+    SCORE_WEIGHT_SEMANTIC: float = 0.30
+    SCORE_WEIGHT_SKILL_OVERLAP: float = 0.25
+    SCORE_WEIGHT_DIFFICULTY_FIT: float = 0.15
+    SCORE_WEIGHT_REPO_ACTIVITY: float = 0.10
+    SCORE_WEIGHT_POPULARITY: float = 0.10
+    SCORE_WEIGHT_FRESHNESS: float = 0.10
+    # Live GitHub results scoring at least this are stored by the worker.
+    PERSIST_LIVE_SCORE_THRESHOLD: float = 0.5
 
     @property
     def admin_usernames(self) -> set[str]:

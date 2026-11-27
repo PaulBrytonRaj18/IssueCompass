@@ -1,348 +1,170 @@
-from datetime import datetime, timezone
-from unittest.mock import MagicMock
+"""Tests for the single scoring pass (app.services.scoring_service)."""
 
-from app.models.models import Issue, Repository
-from app.services import scoring_service
+from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
+import pytest
+from app.services import scoring_service as s
 
-def _make_repo(**kwargs):
-    defaults = dict(
-        id=1,
-        github_id=1,
-        full_name="owner/repo",
-        name="repo",
-        owner_login="owner",
-        html_url="https://github.com/owner/repo",
-        stars=100,
-        forks=10,
-        primary_language="python",
-        topics=[],
-        is_archived=False,
-        last_indexed=datetime.now(timezone.utc),
-    )
-    defaults.update(kwargs)
-    return MagicMock(spec=Repository, **defaults)
+NOW = datetime.now(timezone.utc)
+
+PY_USER = {
+    "languages": {"python": 0.8, "javascript": 0.2},
+    "topics": ["fastapi"],
+    "top_skills": ["python", "fastapi", "postgresql"],
+    "experience_level": "beginner",
+}
 
 
-def _make_issue(**kwargs):
-    defaults = dict(
-        id=1,
-        github_id=100,
-        number=1,
-        title="Test issue",
-        body="Fix the bug",
-        html_url="https://github.com/owner/repo/issues/1",
-        state="open",
-        labels=[],
-        is_good_first_issue=False,
-        is_help_wanted=False,
-        comments=5,
-        created_at=datetime.now(timezone.utc),
-        required_skills={"categories": {"backend": ["python"]}, "labels": []},
-    )
-    defaults.update(kwargs)
-    return MagicMock(spec=Issue, **defaults)
-
-
-# ── compute_repo_activity_score ─────────────────────────────────
-
-
-def test_archived_repo_scores_zero():
-    repo = _make_repo(is_archived=True)
-    assert scoring_service.compute_repo_activity_score(repo) == 0.0
-
-
-def test_high_stars_boosts_activity():
-    repo = _make_repo(stars=50000, forks=200, last_indexed=datetime.now(timezone.utc))
-    score = scoring_service.compute_repo_activity_score(repo)
-    assert 0.5 < score <= 1.0
-
-
-def test_stale_repo_loses_activity_points():
-    from datetime import timedelta
-
-    repo = _make_repo(stars=50, last_indexed=datetime.now(timezone.utc) - timedelta(days=60))
-    score = scoring_service.compute_repo_activity_score(repo)
-    assert score <= 0.7
-
-
-# ── compute_freshness_score ─────────────────────────────────────
-
-
-def test_recent_issue_scores_max():
-    issue = _make_issue(created_at=datetime.now(timezone.utc))
-    assert scoring_service.compute_freshness_score(issue) == 1.0
-
-
-def test_old_issue_decays():
-    from datetime import timedelta
-
-    issue = _make_issue(created_at=datetime.now(timezone.utc) - timedelta(days=200))
-    assert scoring_service.compute_freshness_score(issue) == 0.2
-
-
-def test_no_created_at_freshness():
-    issue = _make_issue(created_at=None)
-    assert scoring_service.compute_freshness_score(issue) == 0.3
-
-
-# ── compute_popularity_score ────────────────────────────────────
-
-
-def test_popularity_high_stars_many_comments():
-    issue = _make_issue(comments=25)
-    repo = _make_repo(stars=20000, forks=2000)
-    score = scoring_service.compute_popularity_score(issue, repo)
-    assert score > 0.5
-
-
-def test_popularity_low():
-    issue = _make_issue(comments=0)
-    repo = _make_repo(stars=1, forks=0)
-    score = scoring_service.compute_popularity_score(issue, repo)
-    assert score == 0.0
-
-
-# ── compute_interest_match ──────────────────────────────────────
-
-
-def test_interest_match_high_overlap():
-    user_skills = {
-        "languages": {"python": 0.8, "javascript": 0.2},
-        "topics": ["machine-learning"],
-        "categories": {},
-        "top_skills": ["python", "machine-learning"],
+def _issue(**kw):
+    base = {
+        "id": 1,
+        "title": "Add pagination to the FastAPI users endpoint",
+        "body": "Uses PostgreSQL",
+        "labels": ["good first issue"],
+        "is_good_first_issue": True,
+        "required_skills": {"skills": ["fastapi", "postgresql"], "complexity": 0.25},
+        "updated_at": NOW - timedelta(days=2),
+        "skill_vector": None,
+        "embedding_model": None,
     }
-    issue_skills = {
-        "categories": {"ai_ml": ["python", "pytorch"]},
-        "labels": ["machine-learning"],
+    base.update(kw)
+    return base
+
+
+def _repo(**kw):
+    base = {
+        "primary_language": "Python",
+        "stars": 5000,
+        "forks": 400,
+        "pushed_at": NOW - timedelta(days=1),
+        "is_archived": False,
     }
-    score = scoring_service.compute_interest_match(user_skills, issue_skills)
-    assert score > 0.3
+    base.update(kw)
+    return base
 
 
-def test_interest_match_no_overlap():
-    user_skills = {
-        "languages": {"ruby": 1.0},
-        "topics": [],
-        "categories": {},
-        "top_skills": ["ruby"],
-    }
-    issue_skills = {
-        "categories": {"frontend": ["javascript"]},
-        "labels": ["react"],
-    }
-    score = scoring_service.compute_interest_match(user_skills, issue_skills)
-    assert score <= 0.4
+class TestFactors:
+    def test_semantic_requires_same_model(self):
+        v = [1.0, 0.0]
+        assert s.semantic_factor(v, "jina:128", v, "jina:128") == pytest.approx(1.0)
+        assert s.semantic_factor(v, "jina:128", v, "hash-v2") is None
+        assert s.semantic_factor(None, "jina:128", v, "jina:128") is None
 
-
-def test_interest_match_empty_user_skills():
-    user_skills = {"languages": {}, "topics": [], "categories": {}, "top_skills": []}
-    issue_skills = {"categories": {"backend": ["python"]}, "labels": ["api"]}
-    score = scoring_service.compute_interest_match(user_skills, issue_skills)
-    assert score == 0.3
-
-
-# ── compute_final_score ─────────────────────────────────────────
-
-
-def test_final_score_perfect():
-    score = scoring_service.compute_final_score(
-        skill_similarity=1.0,
-        repo_activity=1.0,
-        freshness=1.0,
-        interest_match=1.0,
-        popularity=1.0,
-    )
-    assert score == 1.0
-
-
-def test_final_score_zero():
-    score = scoring_service.compute_final_score(
-        skill_similarity=0.0,
-        repo_activity=0.0,
-        freshness=0.0,
-        interest_match=0.0,
-        popularity=0.0,
-    )
-    assert score == 0.0
-
-
-def test_final_score_weighted():
-    score = scoring_service.compute_final_score(
-        skill_similarity=1.0,
-        repo_activity=0.0,
-        freshness=0.0,
-        interest_match=0.0,
-        popularity=0.0,
-    )
-    assert score == scoring_service.SCORE_WEIGHTS["skill_match"]
-
-
-# ── explain_score ───────────────────────────────────────────────
-
-
-def test_explain_score_strong():
-    text = scoring_service.explain_score(
-        skill_similarity=1.0,
-        repo_activity=1.0,
-        freshness=1.0,
-        interest_match=1.0,
-        popularity=1.0,
-        matching_skills=["python", "fastapi"],
-    )
-    assert "Strong match" in text
-    assert "python" in text
-
-
-def test_explain_score_partial():
-    text = scoring_service.explain_score(
-        skill_similarity=0.2,
-        repo_activity=0.0,
-        freshness=0.1,
-        interest_match=0.0,
-        popularity=0.0,
-        matching_skills=[],
-    )
-    assert "Partial match" in text
-
-
-class TestScoreLiveIssue:
-    """Tests for the new proxy scorer for live GitHub issues."""
-
-    BASE_USER_SKILLS = {
-        "languages": {"python": 0.7, "typescript": 0.3},
-        "topics": ["web", "api"],
-        "top_skills": ["fastapi", "react"],
-        "categories": {"backend": 0.6, "frontend": 0.4},
-        "experience_level": "intermediate",
-    }
-
-    BASE_REPO = {
-        "language": "Python",
-        "topics": ["api", "web"],
-        "stargazers_count": 5000,
-        "forks_count": 300,
-        "full_name": "testorg/testrepo",
-        "name": "testrepo",
-        "archived": False,
-    }
-
-    BASE_ISSUE = {
-        "title": "Fix authentication bug",
-        "body": "The login endpoint returns 500 on empty password.",
-        "labels": [{"name": "good first issue"}, {"name": "bug"}],
-        "updated_at": "2025-05-01T00:00:00Z",
-        "created_at": "2025-04-28T00:00:00Z",
-        "comments": 8,
-        "pull_request": None,
-    }
-
-    def test_pull_request_always_scores_zero(self):
-        issue_as_pr = {**self.BASE_ISSUE, "pull_request": {"url": "https://..."}}
-        score = scoring_service.score_live_issue(self.BASE_USER_SKILLS, issue_as_pr, self.BASE_REPO)
-        assert score == 0.0
-
-    def test_perfect_language_match_scores_high(self):
-        score = scoring_service.score_live_issue(
-            self.BASE_USER_SKILLS, self.BASE_ISSUE, self.BASE_REPO
+    def test_skill_overlap_coverage_and_language(self):
+        overlap, matched = s.skill_overlap_factor(
+            {"python", "fastapi"}, {"fastapi", "redis"}, "Python"
         )
-        assert score >= 0.55, f"Expected strong match, got {score}"
+        assert overlap == pytest.approx(0.6 * 0.5 + 0.4 * 1.0)
+        assert matched[0] == "python" and "fastapi" in matched
 
-    def test_language_mismatch_scores_lower(self):
-        repo_rust = {**self.BASE_REPO, "language": "Rust", "topics": []}
-        score = scoring_service.score_live_issue(self.BASE_USER_SKILLS, self.BASE_ISSUE, repo_rust)
-        assert score <= 0.45, f"Expected weak match for unknown lang, got {score}"
+    def test_skill_overlap_unknown_when_no_data(self):
+        assert s.skill_overlap_factor({"python"}, set(), None) == (None, [])
 
-    def test_good_first_issue_label_increases_score(self):
-        issue_no_label = {**self.BASE_ISSUE, "labels": []}
-        score_with = scoring_service.score_live_issue(
-            self.BASE_USER_SKILLS, self.BASE_ISSUE, self.BASE_REPO
+    def test_difficulty_fit_prefers_matching_level(self):
+        assert s.difficulty_fit_factor("beginner", 0.25) == 1.0
+        assert s.difficulty_fit_factor("beginner", 0.8) < s.difficulty_fit_factor("advanced", 0.8)
+        assert s.difficulty_fit_factor("beginner", None) is None
+
+    def test_repo_activity_from_last_push(self):
+        assert s.repo_activity_factor(_repo(pushed_at=NOW - timedelta(days=2))) == 1.0
+        assert s.repo_activity_factor(_repo(pushed_at=NOW - timedelta(days=400))) == 0.1
+        assert s.repo_activity_factor(_repo(is_archived=True)) == 0.0
+        assert s.repo_activity_factor(_repo(pushed_at=None)) is None
+
+    def test_popularity_log_scaled_and_unknown(self):
+        small = s.popularity_factor(_repo(stars=10, forks=1))
+        big = s.popularity_factor(_repo(stars=50_000, forks=5_000))
+        assert 0 < small < big <= 1.0
+        # Search results have no star count: unknown, not zero.
+        assert s.popularity_factor({"stars": None, "pushed_at": None}) is None
+
+    def test_freshness(self):
+        assert s.freshness_factor({"updated_at": NOW}) == 1.0
+        assert s.freshness_factor({"updated_at": (NOW - timedelta(days=365)).isoformat()}) == 0.15
+        assert s.freshness_factor({"updated_at": None, "created_at": None}) is None
+
+    def test_naive_datetimes_accepted(self):
+        naive = datetime.now() - timedelta(days=1)
+        assert s.freshness_factor({"updated_at": naive}) == 1.0
+        assert s.repo_activity_factor({"pushed_at": naive}) == 1.0
+
+
+class TestCombine:
+    def test_all_factors_present_is_weighted_mean(self):
+        factors = {k: 1.0 for k in s.FACTORS}
+        assert s.combine(factors) == 1.0
+
+    def test_missing_factors_are_rescaled_not_zeroed(self):
+        """A live result without a vector must not be treated as 0 similarity."""
+        with_all = {k: 0.8 for k in s.FACTORS}
+        without_semantic = dict(with_all, semantic=None)
+        as_zero = dict(with_all, semantic=0.0)
+        assert s.combine(without_semantic) > s.combine(as_zero)
+        assert s.combine(without_semantic) < s.combine(with_all)  # small penalty only
+
+    def test_nothing_known_scores_zero(self):
+        assert s.combine({k: None for k in s.FACTORS}) == 0.0
+
+    def test_weights_come_from_settings(self):
+        from app.core.config import get_settings
+
+        factors = {k: 0.0 for k in s.FACTORS}
+        factors["freshness"] = 1.0
+        base = s.combine(factors)
+        with patch.object(get_settings(), "SCORE_WEIGHT_FRESHNESS", 10.0):
+            assert s.combine(factors) > base
+
+    def test_result_is_clamped(self):
+        assert 0.0 <= s.combine({k: 1.0 for k in s.FACTORS}) <= 1.0
+
+
+class TestScoreIssue:
+    def test_good_fit_scores_high_with_explanation(self):
+        result = s.score_issue(PY_USER, _issue(), _repo())
+        assert result.total >= s.QUALITY_GOOD
+        assert "python" in result.matched_skills
+        assert "match" in result.explanation.lower()
+        assert "5,000 stars" in result.explanation
+
+    def test_wrong_stack_scores_lower(self):
+        rust_issue = _issue(
+            title="Fix borrow checker error in parser",
+            body="",
+            required_skills={"skills": ["rust"], "complexity": 0.8},
+            labels=[],
+            is_good_first_issue=False,
         )
-        score_without = scoring_service.score_live_issue(
-            self.BASE_USER_SKILLS, issue_no_label, self.BASE_REPO
+        good = s.score_issue(PY_USER, _issue(), _repo()).total
+        bad = s.score_issue(PY_USER, rust_issue, _repo(primary_language="Rust")).total
+        assert bad < good
+
+    def test_live_dict_without_metadata_still_ranks_reasonably(self):
+        live_issue = {
+            "id": None,
+            "title": "FastAPI docs: document dependency overrides",
+            "body": "",
+            "labels": ["good first issue"],
+            "is_good_first_issue": True,
+            "required_skills": {},
+            "updated_at": NOW.isoformat(),
+        }
+        live_repo = {"primary_language": "python", "stars": None, "forks": None, "pushed_at": None}
+        result = s.score_issue(PY_USER, live_issue, live_repo)
+        assert result.factors["semantic"] is None
+        assert result.factors["popularity"] is None
+        assert result.total > 0.5
+        assert "fastapi" in result.matched_skills
+
+    def test_empty_user_does_not_crash(self):
+        result = s.score_issue({}, _issue(), _repo())
+        assert 0.0 <= result.total <= 1.0
+
+    def test_orm_like_objects_accepted(self):
+        from app.models.models import Issue, Repository
+
+        issue = Issue(id=1, title="python bug", labels=[], required_skills={}, updated_at=NOW)
+        repo = Repository(
+            primary_language="Python", stars=10, forks=0, pushed_at=NOW, is_archived=False
         )
-        assert score_with > score_without
-
-    def test_stale_issue_scores_lower_than_fresh(self):
-        from datetime import datetime, timedelta, timezone
-
-        now = datetime.now(timezone.utc)
-        old_date = (now - timedelta(days=200)).isoformat()
-        fresh_date = (now - timedelta(days=1)).isoformat()
-        fresh_issue = {**self.BASE_ISSUE, "updated_at": fresh_date}
-        stale_issue = {**self.BASE_ISSUE, "updated_at": old_date}
-        score_fresh = scoring_service.score_live_issue(
-            self.BASE_USER_SKILLS, fresh_issue, self.BASE_REPO
-        )
-        score_stale = scoring_service.score_live_issue(
-            self.BASE_USER_SKILLS, stale_issue, self.BASE_REPO
-        )
-        assert score_fresh > score_stale
-
-    def test_empty_skill_json_returns_low_score(self):
-        score = scoring_service.score_live_issue({}, self.BASE_ISSUE, self.BASE_REPO)
-        assert score < 0.30
-
-    def test_score_is_clamped_between_zero_and_one(self):
-        score = scoring_service.score_live_issue(
-            self.BASE_USER_SKILLS, self.BASE_ISSUE, self.BASE_REPO
-        )
-        assert 0.0 <= score <= 1.0
-
-    def test_missing_updated_at_does_not_crash(self):
-        issue_no_date = {**self.BASE_ISSUE, "updated_at": None, "created_at": None}
-        score = scoring_service.score_live_issue(
-            self.BASE_USER_SKILLS, issue_no_date, self.BASE_REPO
-        )
-        assert 0.0 <= score <= 1.0
-
-
-# ── safe_explain_score ──────────────────────────────────────────────
-
-
-class TestSafeExplainScore:
-    def test_returns_string_with_none_inputs(self):
-        text = scoring_service.safe_explain_score(None, None, None, None, None, None)
-        assert isinstance(text, str)
-
-    def test_handles_partial_none_inputs(self):
-        text = scoring_service.safe_explain_score(0.5, None, 0.8, None, 0.3, ["python"])
-        assert isinstance(text, str)
-
-    def test_invalid_args_use_fallback(self):
-        text = scoring_service.safe_explain_score(
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            fallback_score=0.9,
-            issue_id=999,
-        )
-        assert isinstance(text, str)
-
-
-# ── build_live_issue_explanation ────────────────────────────────────
-
-
-class TestBuildLiveIssueExplanation:
-    def test_returns_string(self):
-        text = scoring_service.build_live_issue_explanation(
-            {"languages": {"python": 0.7}},
-            {"labels": [{"name": "bug"}], "pull_request": None},
-            {"language": "Python", "full_name": "org/repo", "stargazers_count": 100},
-            0.75,
-        )
-        assert isinstance(text, str)
-        assert "75" in text
-
-    def test_handles_missing_repo_name(self):
-        text = scoring_service.build_live_issue_explanation(
-            {"languages": {}},
-            {"labels": []},
-            {"language": None, "name": "repo", "stargazers_count": 0},
-            0.3,
-        )
-        assert isinstance(text, str)
+        assert s.score_issue(PY_USER, issue, repo).total > 0
