@@ -3,7 +3,6 @@ from typing import List, Optional
 
 from pgvector.sqlalchemy import Vector  # type: ignore[import-untyped]
 from sqlalchemy import (
-    JSON,
     BigInteger,
     Boolean,
     DateTime,
@@ -13,7 +12,9 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    func,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
@@ -35,15 +36,19 @@ class User(Base):
     followers: Mapped[int] = mapped_column(Integer, default=0)
 
     # Skill fingerprint stored as JSON and vector
-    skill_json: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+    skill_json: Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)
     skill_vector: Mapped[Optional[List[float]]] = mapped_column(Vector(128), nullable=True)
+    # Which model produced skill_vector (e.g. "jina-embeddings-v3:128", "hash-v1").
+    embedding_model: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     skill_last_updated: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
 
     # Timestamps
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        server_default=func.now(),
     )
     last_login: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
@@ -65,8 +70,10 @@ class Repository(Base):
     forks: Mapped[int] = mapped_column(Integer, default=0)
     open_issues_count: Mapped[int] = mapped_column(Integer, default=0)
     primary_language: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
-    topics: Mapped[Optional[List[str]]] = mapped_column(JSON, nullable=True)
+    topics: Mapped[Optional[List[str]]] = mapped_column(JSONB, nullable=True)
     is_archived: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Last push on GitHub — the repository activity signal.
+    pushed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     last_indexed: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
     # Relationships
@@ -85,13 +92,14 @@ class Issue(Base):
     state: Mapped[str] = mapped_column(String(20), default="open", index=True)
 
     # Labels and classification
-    labels: Mapped[Optional[List[str]]] = mapped_column(JSON, nullable=True)
+    labels: Mapped[Optional[List[str]]] = mapped_column(JSONB, nullable=True)
     is_good_first_issue: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     is_help_wanted: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
 
     # Required skills extracted from issue
-    required_skills: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+    required_skills: Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)
     skill_vector: Mapped[Optional[List[float]]] = mapped_column(Vector(128), nullable=True)
+    embedding_model: Mapped[Optional[str]] = mapped_column(String(100), nullable=True, index=True)
     complexity_score: Mapped[float] = mapped_column(Float, default=0.5)
 
     # GitHub metadata
@@ -99,6 +107,10 @@ class Issue(Base):
     author_login: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     created_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     updated_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    # When state/comments were last refreshed from GitHub by the sync job.
+    last_synced_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
     # Foreign key
     repository_id: Mapped[int] = mapped_column(Integer, ForeignKey("repositories.id"), index=True)
@@ -120,7 +132,9 @@ class SavedIssue(Base):
         Integer, ForeignKey("issues.id", ondelete="CASCADE"), index=True
     )
     saved_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        server_default=func.now(),
     )
     status: Mapped[str] = mapped_column(String(50), default="saved")  # saved, in_progress, done
 

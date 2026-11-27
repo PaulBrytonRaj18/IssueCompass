@@ -151,7 +151,7 @@ def check_pgbouncer() -> int:
     return errors
 
 
-_EXPECTED_HEAD = "0004"
+_EXPECTED_HEAD = "0005"
 
 
 async def check_schema() -> int:
