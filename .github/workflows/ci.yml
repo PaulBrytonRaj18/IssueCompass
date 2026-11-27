@@ -18,6 +18,13 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# An explicit `shell: bash` runs steps with `-eo pipefail`. The implicit
+# default is plain `bash -e`, where `cmd | tail` reports tail's exit code and
+# hides failures in cmd.
+defaults:
+  run:
+    shell: bash
+
 # ────────────────────────────────────────────────────────────
 # PRE-FLIGHT: Environment validation
 # ────────────────────────────────────────────────────────────
@@ -145,7 +152,7 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Run tests
-        run: python -m pytest tests/ -v --tb=short --no-header 2>&1 | tail -50
+        run: python -m pytest tests/ -q --tb=short --no-header
         env:
           DATABASE_URL: postgresql://ci:ci@localhost:5432/ci
           DB_SSL_MODE: disable
@@ -412,7 +419,7 @@ jobs:
             fi
             if [ $i -eq 60 ]; then
               echo "::error::Container failed to start within 60 seconds"
-              docker logs issuecompass-ci 2>&1 | tail -50
+              docker logs issuecompass-ci 2>&1 | tail -50 || true
               docker stop issuecompass-ci 2>/dev/null || true
               docker rm issuecompass-ci 2>/dev/null || true
               exit 1
@@ -438,7 +445,7 @@ jobs:
         if: always()
         run: |
           echo "=== Container logs ==="
-          docker logs issuecompass-ci 2>&1 | tail -30
+          docker logs issuecompass-ci 2>&1 | tail -30 || true
 
       - name: Cleanup container
         if: always()

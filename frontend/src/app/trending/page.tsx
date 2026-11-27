@@ -106,7 +106,7 @@ export default function TrendingPage() {
         {!isLoading && matches.length > 0 && (
           <div className="space-y-3">
             {matches.map((match: MatchedIssue, i: number) => (
-              <IssueCard key={`${match.issue.id}-${i}`} match={match} index={i} />
+              <IssueCard key={`${match.issue.github_id}-${i}`} match={match} index={i} />
             ))}
           </div>
         )}

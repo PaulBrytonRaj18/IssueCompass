@@ -22,7 +22,8 @@ export interface SkillFingerprint {
 }
 
 export interface Repository {
-  id: number;
+  /** null for repositories only seen in live GitHub results */
+  id: number | null;
   full_name: string;
   name: string;
   description: string | null;
@@ -34,7 +35,8 @@ export interface Repository {
 }
 
 export interface Issue {
-  id: number;
+  /** null for live GitHub results that are not stored yet (can't be saved) */
+  id: number | null;
   github_id: number;
   number: number;
   title: string;

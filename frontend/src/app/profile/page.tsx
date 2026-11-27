@@ -60,15 +60,9 @@ export default function ProfilePage() {
 
     const load = async () => {
       try {
-        await syncMutation.mutateAsync({
-          github_id: user.githubId!,
-          github_username: user.username!,
-          github_avatar_url: user.avatarUrl,
-          github_name: user.name ?? undefined,
-          email: user.email ?? undefined,
-          public_repos: user.publicRepos ?? 0,
-          followers: user.followers ?? 0,
-        });
+        await syncMutation.mutateAsync(
+          (session as { backendToken?: string } | null)?.backendToken
+        );
       } catch (e) {
         console.error(e);
       } finally {

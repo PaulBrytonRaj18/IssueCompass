@@ -36,10 +36,10 @@ export const IssueCard = memo(function IssueCard({ match, index = 0 }: IssueCard
     LANGUAGE_COLORS[repo?.primary_language?.toLowerCase() ?? ""] ?? "#8b949e";
 
   const handleSave = useCallback(async () => {
-    if (saving || saved) return;
+    if (saving || saved || issue.id === null) return;
     setSaving(true);
     try {
-      await issuesApi.saveIssue(issue.id);
+      await issuesApi.saveIssue(issue.id as number);
       setSaved(true);
       queryClient.invalidateQueries({ queryKey: queryKeys.issues.saved });
     } catch {
@@ -183,15 +183,21 @@ export const IssueCard = memo(function IssueCard({ match, index = 0 }: IssueCard
           <div className="flex items-center gap-1.5">
             <button
               onClick={handleSave}
-              disabled={saving}
+              disabled={saving || issue.id === null}
               aria-label={saved ? "Unsave issue" : "Save issue"}
               aria-pressed={saved}
-              className={`p-1.5 rounded-md transition-colors ${
+              className={`p-1.5 rounded-md transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
                 saved
                   ? "text-[var(--accent)]"
                   : "text-[var(--muted)] hover:text-[var(--foreground)] hover:bg-[var(--surface-2)]"
               }`}
-              title={saved ? "Saved" : "Save issue"}
+              title={
+                issue.id === null
+                  ? "Live GitHub result: it can be saved once it has been indexed"
+                  : saved
+                  ? "Saved"
+                  : "Save issue"
+              }
             >
               {saved ? <BookmarkCheck size={14} /> : <Bookmark size={14} />}
             </button>

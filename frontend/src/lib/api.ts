@@ -65,7 +65,7 @@ api.interceptors.response.use(
       return Promise.reject(error);
     }
 
-    if (status === 401 && !config?._retry && config?.url && !config.url.includes("/auth/refresh") && !config.url.includes("/auth/github/callback")) {
+    if (status === 401 && !config?._retry && config?.url && !config.url.includes("/auth/refresh")) {
       if (!_refreshPromise) {
         const oldToken = _authToken;
         setAuthToken(null);
@@ -122,17 +122,6 @@ export function makeCancelable() {
 }
 
 export const authApi = {
-  githubCallback: (data: {
-    github_id: number;
-    github_username: string;
-    github_avatar_url?: string;
-    github_name?: string;
-    github_bio?: string;
-    email?: string;
-    public_repos?: number;
-    followers?: number;
-  }) => api.post("/auth/github/callback", data),
-
   getMe: (signal?: AbortSignal) =>
     api.get("/auth/me", { signal }),
 
@@ -171,11 +160,6 @@ export const issuesApi = {
     },
     signal?: AbortSignal
   ) => api.get("/issues/trending", { params, signal }),
-
-  triggerIndex: (languages?: string[]) =>
-    api.post("/issues/index", null, {
-      params: { languages: languages?.join(",") },
-    }),
 
   saveIssue: (issueId: number) =>
     api.post(`/issues/save/${issueId}`),
