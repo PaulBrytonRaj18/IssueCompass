@@ -14,7 +14,7 @@ import type { MatchedIssue } from "@/lib/types";
 const LANGUAGES = ["All", "Python", "JavaScript", "TypeScript", "Go", "Rust", "Java"];
 
 export default function TrendingPage() {
-  const { data: session, status } = useSession();
+  const { status } = useSession();
   const router = useRouter();
 
   const [language, setLanguage] = useState("All");

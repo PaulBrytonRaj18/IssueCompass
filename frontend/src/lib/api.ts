@@ -1,4 +1,5 @@
 import axios from "axios";
+import { getSession } from "next-auth/react";
 
 const API_URL =
   process.env.NEXT_PUBLIC_API_URL ||
@@ -65,29 +66,24 @@ api.interceptors.response.use(
       return Promise.reject(error);
     }
 
-    if (status === 401 && !config?._retry && config?.url && !config.url.includes("/auth/refresh")) {
+    if (status === 401 && config && !config._retry) {
+      // Access tokens last 15 minutes. NextAuth refreshes them server-side
+      // (the refresh token never reaches the browser): fetching the session
+      // runs that refresh, then the request is retried once.
       if (!_refreshPromise) {
-        const oldToken = _authToken;
-        setAuthToken(null);
-        _refreshPromise = api.post("/auth/refresh").then(
-          (refreshResp) => {
-            const newToken: string = refreshResp.data.access_token;
-            setAuthToken(newToken);
-            return newToken;
-          },
-          (refreshError) => {
-            setAuthToken(oldToken);
-            throw refreshError;
-          }
-        );
+        _refreshPromise = getSession().then((session) => {
+          const token = (session as { backendToken?: string } | null)?.backendToken ?? null;
+          setAuthToken(token);
+          if (!token) throw new Error("no session");
+          return token;
+        });
       }
-
       try {
         const newToken = await _refreshPromise;
         config._retry = true;
         config.headers.Authorization = `Bearer ${newToken}`;
         return api(config);
-      } catch (refreshError) {
+      } catch {
         error.userMessage = "Your session has expired. Please sign in again.";
         return Promise.reject(error);
       } finally {
@@ -124,9 +120,6 @@ export function makeCancelable() {
 export const authApi = {
   getMe: (signal?: AbortSignal) =>
     api.get("/auth/me", { signal }),
-
-  refreshToken: () =>
-    api.post("/auth/refresh"),
 };
 
 export const githubApi = {

@@ -10,20 +10,31 @@ const BACKEND_URL =
   process.env.NEXT_PUBLIC_API_URL ||
   "https://openissue-backend.onrender.com";
 
-// Re-exchange a minute before the backend token expires.
+// Refresh a minute before the backend access token expires.
 const REFRESH_MARGIN_SECONDS = 60;
 
-type BackendSession = { accessToken: string; expiresAt: number };
+type BackendSession = { accessToken: string; refreshToken: string; expiresAt: number };
 
-function decodeExp(jwt: string): number {
-  try {
-    const payload = JSON.parse(
-      Buffer.from(jwt.split(".")[1], "base64url").toString("utf8")
-    );
-    return typeof payload.exp === "number" ? payload.exp : 0;
-  } catch {
-    return 0;
+async function postBackend(path: string, body: unknown): Promise<Response> {
+  return fetch(`${BACKEND_URL}/api/v1${path}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    cache: "no-store",
+  });
+}
+
+async function readSession(resp: Response, what: string): Promise<BackendSession | null> {
+  if (!resp.ok) {
+    console.error(`Backend ${what} failed: HTTP ${resp.status}`);
+    return null;
   }
+  const data = await resp.json();
+  return {
+    accessToken: data.access_token,
+    refreshToken: data.refresh_token,
+    expiresAt: Math.floor(Date.now() / 1000) + Number(data.expires_in ?? 0),
+  };
 }
 
 /**
@@ -32,22 +43,30 @@ function decodeExp(jwt: string): number {
  */
 async function exchangeWithBackend(githubAccessToken: string): Promise<BackendSession | null> {
   try {
-    const resp = await fetch(`${BACKEND_URL}/api/v1/auth/github/callback`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ github_access_token: githubAccessToken }),
-      cache: "no-store",
-    });
-    if (!resp.ok) {
-      console.error(`Backend sign-in failed: HTTP ${resp.status}`);
-      return null;
-    }
-    const data = await resp.json();
-    return { accessToken: data.access_token, expiresAt: decodeExp(data.access_token) };
+    return await readSession(
+      await postBackend("/auth/github/callback", { github_access_token: githubAccessToken }),
+      "sign-in"
+    );
   } catch (err) {
     console.error("Backend sign-in failed:", err);
     return null;
   }
+}
+
+/** Rotate the refresh token: one use each; the backend returns a new pair. */
+async function refreshWithBackend(refreshToken: string): Promise<BackendSession | null> {
+  try {
+    return await readSession(await postBackend("/auth/refresh", { refresh_token: refreshToken }), "refresh");
+  } catch (err) {
+    console.error("Backend refresh failed:", err);
+    return null;
+  }
+}
+
+function storeBackendSession(token: JWT, backend: BackendSession | null): void {
+  token.backendToken = backend?.accessToken;
+  token.backendRefreshToken = backend?.refreshToken;
+  token.backendTokenExpiresAt = backend?.expiresAt;
 }
 
 const authOptions: NextAuthOptions = {
@@ -71,19 +90,26 @@ const authOptions: NextAuthOptions = {
         token.bio = (profile as { bio: string }).bio;
         token.publicRepos = (profile as { public_repos: number }).public_repos;
         token.followers = (profile as { followers: number }).followers;
-        token.backendToken = undefined;
+        storeBackendSession(token, null);
       }
 
       const now = Math.floor(Date.now() / 1000);
       const expiresAt = (token.backendTokenExpiresAt as number | undefined) ?? 0;
-      if (
-        token.githubAccessToken &&
-        (!token.backendToken || expiresAt - REFRESH_MARGIN_SECONDS < now)
-      ) {
-        const backend = await exchangeWithBackend(token.githubAccessToken as string);
-        token.backendToken = backend?.accessToken;
-        token.backendTokenExpiresAt = backend?.expiresAt;
+      if (token.backendToken && expiresAt - REFRESH_MARGIN_SECONDS > now) {
+        return token; // still valid
       }
+      // Access tokens last 15 minutes: refresh with the rotating refresh
+      // token, and if the backend session is gone (logout elsewhere, reuse
+      // detected, expiry) sign in again with the GitHub token, which never
+      // leaves this server.
+      let backend: BackendSession | null = null;
+      if (token.backendRefreshToken) {
+        backend = await refreshWithBackend(token.backendRefreshToken as string);
+      }
+      if (!backend && token.githubAccessToken) {
+        backend = await exchangeWithBackend(token.githubAccessToken as string);
+      }
+      storeBackendSession(token, backend);
       return token;
     },
     async session({ session, token }) {
@@ -109,6 +135,18 @@ const authOptions: NextAuthOptions = {
       (session as typeof session & { backendToken?: string }).backendToken =
         token.backendToken as string | undefined;
       return session;
+    },
+  },
+  events: {
+    // End the backend session too, so its tokens stop working immediately.
+    async signOut({ token }) {
+      const refreshToken = (token as JWT | null)?.backendRefreshToken as string | undefined;
+      if (!refreshToken) return;
+      try {
+        await postBackend("/auth/logout", { refresh_token: refreshToken });
+      } catch (err) {
+        console.error("Backend logout failed:", err);
+      }
     },
   },
   pages: {

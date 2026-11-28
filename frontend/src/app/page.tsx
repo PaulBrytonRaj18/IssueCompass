@@ -1,7 +1,7 @@
 "use client";
 import { signIn, useSession } from "next-auth/react";
 import { useRouter } from "next/navigation";
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState } from "react";
 import { Github, ArrowRight, GitCommit, GitPullRequest, BookOpen, BarChart3, Hash, ExternalLink } from "lucide-react";
 
 const DEMO_MATCHES = [

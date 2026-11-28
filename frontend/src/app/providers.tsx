@@ -1,9 +1,10 @@
 "use client";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { AnimatePresence } from "framer-motion";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { ReactQueryDevtools } from "@tanstack/react-query-devtools";
-import { SessionProvider } from "next-auth/react";
+import { SessionProvider, useSession } from "next-auth/react";
+import { setAuthToken } from "@/lib/api";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { ToastProvider } from "@/components/Toast";
 import { ThemeProvider } from "@/components/ThemeProvider";
@@ -17,6 +18,16 @@ function getQueryClient() {
   return browserQueryClient;
 }
 
+/** Keep the API client's bearer token in step with the NextAuth session. */
+function BackendTokenSync() {
+  const { data: session } = useSession();
+  const token = (session as { backendToken?: string } | null)?.backendToken;
+  useEffect(() => {
+    if (token) setAuthToken(token);
+  }, [token]);
+  return null;
+}
+
 export function Providers({ children }: { children: React.ReactNode }) {
   const [queryClient] = useState(getQueryClient);
 
@@ -24,7 +35,10 @@ export function Providers({ children }: { children: React.ReactNode }) {
     <ErrorBoundary>
       <ThemeProvider>
         <QueryClientProvider client={queryClient}>
-          <SessionProvider>
+          {/* Refetch every 4 minutes so the 15-minute API token is refreshed
+              server-side before it expires. */}
+          <SessionProvider refetchInterval={4 * 60} refetchOnWindowFocus>
+            <BackendTokenSync />
             <ToastProvider>
               <AnimatePresence mode="wait">
                 {children}

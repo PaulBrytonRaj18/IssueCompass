@@ -10,7 +10,7 @@ import { complexityLabel, complexityColor, timeAgo, LANGUAGE_COLORS } from "@/li
 import type { Issue } from "@/lib/types";
 
 export default function SavedPage() {
-  const { data: session, status } = useSession();
+  const { status } = useSession();
   const router = useRouter();
   const { data: issues, isLoading } = useSavedIssues();
 
