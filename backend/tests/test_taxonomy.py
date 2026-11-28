@@ -59,7 +59,11 @@ class TestCanonicalNames:
         assert taxonomy.extract_skills("ruby on rails upgrade") == ["rails"]
 
     def test_frameworks_imply_languages(self):
-        assert taxonomy.languages_for(["django", "react", "docker"]) == ["python", "javascript"]
+        assert taxonomy.languages_for(["django", "react", "docker"]) == [
+            "python",
+            "javascript",
+            "typescript",
+        ]
 
     def test_normalize_keeps_unknown_terms(self):
         assert taxonomy.normalize(["Python", "cli-tools"]) == {"python", "cli-tools"}
@@ -85,7 +89,8 @@ class TestSkillServiceUsesTaxonomy:
         assert set(req["skills"]) >= {"javascript", "react"}
         assert "java" not in req["skills"]
         assert "frontend" in req["categories"]
-        assert req["languages"] == ["javascript"]
+        # React projects are written in JavaScript or TypeScript.
+        assert req["languages"] == ["javascript", "typescript"]
 
     async def test_fingerprint_categories_are_precise(self):
         repos = [
@@ -115,3 +120,12 @@ class TestEverydayWords:
     def test_still_counts_in_search_and_structured_fields(self):
         assert "nodejs" in taxonomy.extract_skills("node api", allow_ambiguous=True)
         assert taxonomy.canonical("less") == "css"
+
+
+class TestReviewFindings:
+    def test_vite_is_not_webpack(self):
+        assert taxonomy.canonical("vite") == "vite"
+        assert taxonomy.extract_skills("migrate the build to Vite") == ["vite"]
+
+    def test_react_query_keeps_typescript_repositories(self):
+        assert set(taxonomy.languages_for(["react"])) == {"javascript", "typescript"}

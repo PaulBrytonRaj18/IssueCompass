@@ -30,8 +30,11 @@ DEFAULT_LIMIT = "60/minute"
 
 def _storage_uri() -> str:
     url = settings.REDIS_URL
-    if url.startswith(("redis://", "rediss://")):
+    if url.startswith(("redis://", "rediss://", "redis+unix://")):
         return url
+    if url.startswith("unix://"):
+        # The `limits` library names the socket scheme redis+unix://.
+        return "redis+" + url
     logger.warning("Rate limiting uses per-process memory (REDIS_URL is not a redis:// URL)")
     return "memory://"
 

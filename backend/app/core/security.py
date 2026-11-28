@@ -60,7 +60,12 @@ def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -
         **data,
         "type": "access",
         "iat": now,
-        "exp": now + (expires_delta or timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)),
+        "exp": now
+        + (
+            expires_delta
+            if expires_delta is not None
+            else timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
+        ),
     }
     return jwt.encode(claims, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
 

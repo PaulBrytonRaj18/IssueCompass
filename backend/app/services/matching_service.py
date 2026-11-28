@@ -115,8 +115,12 @@ def _live_match_passes_filters(match: dict, filters: dict) -> bool:
         return False
     language = filters.get("language")
     if language:
-        repo_lang = (match["repository"].get("primary_language") or "").lower()
-        if repo_lang != language.lower():
+        repo_lang = match["repository"].get("primary_language") or ""
+
+        def _canon(name: str) -> str:
+            return taxonomy.canonical(name) or name.strip().lower()
+
+        if _canon(repo_lang) != _canon(language):
             return False
     return True
 

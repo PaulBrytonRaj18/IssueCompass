@@ -20,11 +20,14 @@ function getQueryClient() {
 
 /** Keep the API client's bearer token in step with the NextAuth session. */
 function BackendTokenSync() {
-  const { data: session } = useSession();
+  const { data: session, status } = useSession();
   const token = (session as { backendToken?: string } | null)?.backendToken;
   useEffect(() => {
-    if (token) setAuthToken(token);
-  }, [token]);
+    if (status === "loading") return;
+    // Clear the token when there is no session or the session has no
+    // backend token, so a previous user's token is never reused.
+    setAuthToken(status === "authenticated" && token ? token : null);
+  }, [status, token]);
   return null;
 }
 

@@ -8,6 +8,7 @@ reducing API consumption and improving response latency.
 import asyncio
 import hashlib
 import logging
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
@@ -40,6 +41,7 @@ _http = LoopLocalClient(
 # search allows only 30 requests/minute, so one shared counter would mix them up.
 _gh_rate_remaining: Dict[str, int] = {}
 _gh_rate_limit: Dict[str, int] = {}
+_gh_rate_reset: Dict[str, float] = {}  # unix time when the bucket refills
 
 
 def _bucket_for(url: str) -> str:
@@ -47,7 +49,16 @@ def _bucket_for(url: str) -> str:
 
 
 def rate_remaining(bucket: str) -> Optional[int]:
-    """Last known remaining requests for a bucket, or None if not seen yet."""
+    """Last known remaining requests for a bucket; None if unknown or its window has reset.
+
+    Without the reset check, a recorded 0 would block live fetching forever,
+    since skipping requests means the counter is never refreshed.
+    """
+    reset_at = _gh_rate_reset.get(bucket)
+    if reset_at is not None and time.time() >= reset_at:
+        _gh_rate_remaining.pop(bucket, None)
+        _gh_rate_reset.pop(bucket, None)
+        return None
     return _gh_rate_remaining.get(bucket)
 
 
@@ -149,6 +160,12 @@ async def _gh_request(method: str, url: str, **kwargs) -> httpx.Response:
         limit = resp.headers.get("X-RateLimit-Limit")
         if limit is not None:
             _gh_rate_limit[bucket] = int(limit)
+        reset = resp.headers.get("X-RateLimit-Reset")
+        if reset is not None:
+            try:
+                _gh_rate_reset[bucket] = float(reset)
+            except ValueError:
+                pass
         cap = _gh_rate_limit.get(bucket, 0)
         if cap and int(remaining) < cap * 0.1:
             logger.warning("GitHub %s rate limit low: %s of %d remaining", bucket, remaining, cap)

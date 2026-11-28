@@ -71,6 +71,9 @@ export default function DashboardPage() {
     setSearchActive(false);
   }, []);
 
+  // Undefined until the NextAuth server has a backend session; when it
+  // arrives later (after a retry) the sync effect below runs again.
+  const backendToken = (session as { backendToken?: string } | null)?.backendToken;
   const syncMutation = useSyncUserToBackend();
   const analyzeMutation = useAnalyzeProfile();
 
@@ -96,13 +99,11 @@ export default function DashboardPage() {
       router.push("/");
       return;
     }
-    if (status !== "authenticated") return;
+    if (status !== "authenticated" || !backendToken || syncMutation.isSuccess) return;
 
     const boot = async () => {
       try {
-        await syncMutation.mutateAsync(
-          (session as { backendToken?: string } | null)?.backendToken
-        );
+        await syncMutation.mutateAsync(backendToken);
       } catch {
         return; // surfaced via syncMutation.error / matches error state
       }
@@ -120,7 +121,7 @@ export default function DashboardPage() {
 
     boot();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [status]);
+  }, [status, backendToken]);
 
   const handleReanalyze = useCallback(async () => {
     if (!user?.username) return;

@@ -42,6 +42,7 @@ export default function ProfilePage() {
     followers?: number;
   };
 
+  const backendToken = (session as { backendToken?: string } | null)?.backendToken;
   const syncMutation = useSyncUserToBackend();
   const {
     data: fingerprint,
@@ -57,12 +58,15 @@ export default function ProfilePage() {
       return;
     }
     if (status !== "authenticated" || !user?.username) return;
+    if (!backendToken) {
+      setInitialLoading(false);
+      return; // runs again when the session's backend token arrives
+    }
+    if (syncMutation.isSuccess) return;
 
     const load = async () => {
       try {
-        await syncMutation.mutateAsync(
-          (session as { backendToken?: string } | null)?.backendToken
-        );
+        await syncMutation.mutateAsync(backendToken);
       } catch (e) {
         console.error(e);
       } finally {
@@ -71,7 +75,7 @@ export default function ProfilePage() {
     };
     load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [status]);
+  }, [status, backendToken]);
 
   const handleReanalyze = async () => {
     if (!user?.username) return;

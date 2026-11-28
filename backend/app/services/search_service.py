@@ -36,6 +36,7 @@ DIFFICULTY_TERMS = {
         "first",
         "good first",
         "good-first",
+        "good-first-issue",
         "junior",
         "entry",
         "low hanging",
@@ -62,7 +63,14 @@ DIFFICULTY_TERMS = {
 }
 
 LABEL_TERMS = {
-    "good_first": ["good first issue", "good-first", "good first", "beginner friendly", "starter"],
+    "good_first": [
+        "good first issue",
+        "good-first-issue",
+        "good-first",
+        "good first",
+        "beginner friendly",
+        "starter",
+    ],
     "help_wanted": ["help wanted", "help-wanted"],
 }
 
@@ -247,7 +255,11 @@ async def smart_search(
         db=db, intent=intent, limit=max(limit + offset, 50), use_semantic=use_semantic
     )
     if len(results) < limit + offset:
-        results.extend(await _github_fallback(query, intent))
+        # GitHub can return issues already found in the database; keep the stored copy.
+        known = {getattr(r["issue"], "github_id", None) for r in results}
+        results.extend(
+            r for r in await _github_fallback(query, intent) if r["issue"].github_id not in known
+        )
 
     for r in results:
         r["relevance"] = r["match_score"]
@@ -280,6 +292,8 @@ def _filter_conditions(intent: SearchIntent) -> list:
         conditions.append(_language_condition(intent))
     if intent.difficulty == "beginner":
         conditions.append(or_(Issue.complexity_score < 0.35, Issue.is_good_first_issue.is_(True)))
+    elif intent.difficulty == "intermediate":
+        conditions.append(Issue.complexity_score.between(0.35, 0.65))
     elif intent.difficulty == "advanced":
         conditions.append(Issue.complexity_score > 0.65)
     if "good_first" in intent.labels:

@@ -1,4 +1,5 @@
 import hashlib
+import json
 import logging
 from typing import Dict, List, Literal, Optional
 
@@ -357,10 +358,11 @@ async def smart_search_issues(
     user = current_user
 
     # Personalised rankings differ per user, so the key carries the user id.
-    query_hash = hashlib.sha256(q.strip().lower().encode()).hexdigest()[:24]
+    params = json.dumps(
+        [q.strip().lower(), language, difficulty, label, limit, offset], separators=(",", ":")
+    )
     cache_key = (
-        f"smart:{user.id if user else 'anon'}:{query_hash}:"
-        f"{language or ''}:{difficulty or ''}:{label or ''}:{limit}:{offset}"
+        f"smart:{user.id if user else 'anon'}:{hashlib.sha256(params.encode()).hexdigest()[:32]}"
     )
     cached = await cache_get(cache_key)
     if cached:

@@ -162,6 +162,9 @@ async def query_to_vector(text: str) -> Tuple[Vector, Optional[str]]:
     if ai_service.EMBEDDINGS_ENABLED:
         return await _embed(text, TASK_QUERY)
     weights = {name: 1.0 for name in taxonomy.extract_skills(text, allow_ambiguous=True)}
+    if not weights:
+        # An all-zero vector would rank rows by meaningless distances.
+        return None, None
     return _hash_vector(weights), HASH_MODEL
 
 
