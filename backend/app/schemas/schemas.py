@@ -20,8 +20,20 @@ class GitHubTokenExchange(BaseModel):
 
 class TokenResponse(BaseModel):
     access_token: str
+    refresh_token: str
+    expires_in: int  # seconds until access_token expires
     token_type: str = "bearer"
     user: "UserPublic"
+
+
+class RefreshRequest(BaseModel):
+    refresh_token: str = Field(min_length=20, max_length=200)
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class LogoutRequest(RefreshRequest):
+    pass
 
 
 # ─── User Schemas ────────────────────────────────────────────

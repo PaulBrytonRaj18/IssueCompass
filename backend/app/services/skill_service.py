@@ -79,9 +79,15 @@ def _fingerprint_skill_weights(fingerprint: Dict[str, Any]) -> Dict[str, float]:
 
 
 def _issue_skill_weights(
-    title: str | None, body: str | None, labels: Iterable[str] | None
+    title: str | None,
+    body: str | None,
+    labels: Iterable[str] | None,
+    skills: Iterable[str] | None = None,
 ) -> Dict[str, float]:
     weights: Dict[str, float] = {}
+    for term in skills or []:
+        name = taxonomy.canonical(term) or str(term).lower()
+        weights[name] = 0.9  # already-extracted requirements (LLM or taxonomy)
     for name in taxonomy.extract_skills(f"{title or ''}\n{body or ''}"):
         weights[name] = 0.8
     for name in taxonomy.extract_skills(title or ""):
@@ -131,15 +137,22 @@ async def skill_fingerprint_to_vector(fingerprint: Dict[str, Any]) -> Tuple[Vect
 
 
 async def issue_text_to_vector(
-    title: str | None, body: str | None, labels: List[str] | None
+    title: str | None,
+    body: str | None,
+    labels: List[str] | None,
+    skills: List[str] | None = None,
 ) -> Tuple[Vector, Optional[str]]:
-    """(vector, model) for an issue; (None, None) if embedding failed."""
+    """(vector, model) for an issue; (None, None) if embedding failed.
+
+    ``skills`` (the issue's extracted requirements) feed the hash vector; the
+    embedding model reads the text itself.
+    """
     if ai_service.EMBEDDINGS_ENABLED:
         text = f"{title or ''}\n{body or ''}\nLabels: {', '.join(labels or [])}"[:2000]
         if not text.strip():
             return None, None
         return await _embed(text, TASK_PASSAGE)
-    return _hash_vector(_issue_skill_weights(title, body, labels)), HASH_MODEL
+    return _hash_vector(_issue_skill_weights(title, body, labels, skills)), HASH_MODEL
 
 
 async def query_to_vector(text: str) -> Tuple[Vector, Optional[str]]:

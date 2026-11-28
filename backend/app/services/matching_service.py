@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.cache import cache_get, cache_set
 from app.core.config import get_settings
+from app.core.database import tune_vector_search
 from app.models.models import Issue, Repository, User
 from app.services import scoring_service, taxonomy
 from app.services.scoring_service import cosine_similarity  # noqa: F401  (re-export)
@@ -232,6 +233,7 @@ async def _get_db_candidates(db: AsyncSession, user: User, filters: dict) -> lis
 
     if user.skill_vector is not None and user.embedding_model:
         # Nearest neighbours via pgvector (uses the HNSW index on open issues).
+        await tune_vector_search(db)
         stmt = (
             _filtered_issue_query(filters)
             .where(

@@ -180,9 +180,9 @@ async def store_issue_items(ctx, items: List[Dict[str, Any]]) -> Dict[str, Any]:
                         item.get("body") or "",
                         _labels(item),
                     )
-                    required, (vector, model) = await asyncio.gather(
-                        skill_service.extract_required_skills(title, body, labels),
-                        skill_service.issue_text_to_vector(title, body, labels),
+                    required = await skill_service.extract_required_skills(title, body, labels)
+                    vector, model = await skill_service.issue_text_to_vector(
+                        title, body, labels, required.get("skills")
                     )
                     return required, vector, model
 
@@ -367,7 +367,10 @@ async def reembed_task(ctx: dict, batch: int = REEMBED_BATCH) -> Dict[str, int]:
         )
         for issue in issues:
             vector, used = await skill_service.issue_text_to_vector(
-                issue.title, issue.body, issue.labels
+                issue.title,
+                issue.body,
+                issue.labels,
+                (issue.required_skills or {}).get("skills"),
             )
             if vector is not None:
                 issue.skill_vector, issue.embedding_model = vector, used

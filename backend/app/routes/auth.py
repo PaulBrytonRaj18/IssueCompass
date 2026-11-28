@@ -1,56 +1,36 @@
-from datetime import datetime, timedelta, timezone
-from typing import Optional
+from datetime import datetime, timezone
 
-import jwt
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core import security
 from app.core.cache import cache_delete, cache_get, cache_set
-from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.dependencies import get_current_user
 from app.core.ratelimit import limiter
+from app.core.security import create_access_token  # noqa: F401  (re-export)
 from app.models.models import User
-from app.schemas.schemas import GitHubTokenExchange, TokenResponse, UserPublic
+from app.schemas.schemas import (
+    GitHubTokenExchange,
+    LogoutRequest,
+    RefreshRequest,
+    TokenResponse,
+    UserPublic,
+)
 from app.services import github_service
 
 router = APIRouter(prefix="/auth", tags=["auth"])
-settings = get_settings()
-
-TOKEN_COOKIE_NAME = "ic_token"
 
 
-def _set_token_cookie(response: Response, token: str, request: Request | None = None) -> None:
-    max_age = settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60
-    # Only set Secure if the request came over HTTPS.
-    # Browsers reject Secure cookies on http://localhost, which breaks local dev entirely.
-    is_secure = settings.COOKIE_SECURE and (request is None or request.url.scheme == "https")
-    response.set_cookie(
-        key=TOKEN_COOKIE_NAME,
-        value=token,
-        max_age=max_age,
-        httponly=True,
-        samesite="strict",
-        secure=is_secure,
-        path="/",
+def _token_response(tokens: security.IssuedTokens, user: User) -> TokenResponse:
+    return TokenResponse(
+        access_token=tokens.access_token,
+        refresh_token=tokens.refresh_token,
+        expires_in=tokens.expires_in,
+        token_type="bearer",
+        user=UserPublic.model_validate(user),
     )
-
-
-def _unset_token_cookie(response: Response) -> None:
-    response.delete_cookie(
-        key=TOKEN_COOKIE_NAME,
-        path="/",
-    )
-
-
-def create_access_token(data: dict, expires_delta: Optional[timedelta] = None):
-    to_encode = data.copy()
-    expire = datetime.now(timezone.utc) + (
-        expires_delta or timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
-    )
-    to_encode.update({"exp": expire})
-    return jwt.encode(to_encode, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
 
 
 @router.post("/github/callback", response_model=TokenResponse)
@@ -103,25 +83,13 @@ async def github_callback(
     user.followers = profile.get("followers") or 0
     user.last_login = datetime.now(timezone.utc)
 
+    await db.flush()
+    tokens = await security.start_session(db, user.id)
     await db.commit()
     await db.refresh(user)
 
     await cache_delete(f"auth:me:{user.id}")
-
-    access_token = create_access_token({"sub": str(user.id)})
-
-    resp = TokenResponse(
-        access_token=access_token,
-        token_type="bearer",
-        user=UserPublic.model_validate(user),
-    )
-    response = Response(
-        content=resp.model_dump_json(),
-        media_type="application/json",
-        status_code=200,
-    )
-    _set_token_cookie(response, access_token, request)
-    return response
+    return _token_response(tokens, user)
 
 
 @router.get("/me", response_model=UserPublic)
@@ -145,27 +113,45 @@ async def get_me(
 
 
 @router.post("/refresh", response_model=TokenResponse)
+@limiter.limit("120/minute")
 async def refresh_token(
     request: Request,
-    current_user: User = Depends(get_current_user),
+    body: RefreshRequest,
     db: AsyncSession = Depends(get_db),
 ):
-    """Refresh the access token. Returns a new JWT."""
-    current_user.last_login = datetime.now(timezone.utc)
+    """
+    Exchange a refresh token for a new access token and a new refresh token.
+
+    Each refresh token works once. Replaying a used one (outside a 30 s
+    grace window for parallel refreshes) revokes the whole session.
+    """
+    try:
+        tokens = await security.rotate_refresh_token(db, body.refresh_token)
+    except security.InvalidRefreshTokenError:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Your session has ended. Please sign in again.",
+        )
+    user_id = int(security.decode_access_token(tokens.access_token)["sub"])
+    user = (await db.execute(select(User).where(User.id == user_id))).scalar_one()
+    user.last_login = datetime.now(timezone.utc)
     await db.commit()
-    new_token = create_access_token({"sub": str(current_user.id)})
+    return _token_response(tokens, user)
 
-    await cache_delete(f"auth:me:{current_user.id}")
 
-    resp = TokenResponse(
-        access_token=new_token,
-        token_type="bearer",
-        user=UserPublic.model_validate(current_user),
-    )
-    response = Response(
-        content=resp.model_dump_json(),
-        media_type="application/json",
-        status_code=200,
-    )
-    _set_token_cookie(response, new_token, request)
-    return response
+@router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
+@limiter.limit("60/minute")
+async def logout(
+    request: Request,
+    body: LogoutRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """End a session: its refresh token stops working and its access tokens are rejected.
+
+    Always answers 204, so it can't be used to probe which tokens exist.
+    """
+    session_id = await security.session_for_refresh_token(db, body.refresh_token)
+    if session_id:
+        await security.revoke_session(db, session_id, "logout")
+        await db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

@@ -168,3 +168,9 @@ class TestScoreIssue:
             primary_language="Python", stars=10, forks=0, pushed_at=NOW, is_archived=False
         )
         assert s.score_issue(PY_USER, issue, repo).total > 0
+
+
+def test_zero_vector_is_unknown_not_dissimilar():
+    """Found by the offline evaluation: issues with no recognised skills got 0 similarity."""
+    zero, unit = [0.0, 0.0], [1.0, 0.0]
+    assert s.semantic_factor(unit, "m", zero, "m") is None

@@ -10,9 +10,9 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from app import worker
+from app.core import security
 from app.core.database import AsyncSessionLocal
 from app.models.models import Issue, Repository, SavedIssue, User
-from app.routes.auth import create_access_token
 from app.services import github_service, skill_service
 from sqlalchemy import func, select
 
@@ -283,10 +283,18 @@ async def seed_user_and_issues():
         return user.id
 
 
+async def auth_headers(user_id: int) -> dict:
+    """Bearer header for a real, active session."""
+    async with AsyncSessionLocal() as db:
+        tokens = await security.start_session(db, user_id)
+        await db.commit()
+    return {"Authorization": f"Bearer {tokens.access_token}"}
+
+
 class TestMatchesEndpoint:
     async def test_ranks_by_fit_using_pgvector_candidates(self, api):
         uid = await seed_user_and_issues()
-        headers = {"Authorization": f"Bearer {create_access_token({'sub': str(uid)})}"}
+        headers = await auth_headers(uid)
         with patch.object(
             github_service, "fetch_live_issues_for_user", new=AsyncMock(return_value=[])
         ):
@@ -301,7 +309,7 @@ class TestMatchesEndpoint:
 
     async def test_language_filter_on_real_rows(self, api):
         uid = await seed_user_and_issues()
-        headers = {"Authorization": f"Bearer {create_access_token({'sub': str(uid)})}"}
+        headers = await auth_headers(uid)
         with patch.object(
             github_service, "fetch_live_issues_for_user", new=AsyncMock(return_value=[])
         ):
@@ -313,7 +321,7 @@ class TestMatchesEndpoint:
         uid = await seed_user_and_issues()
         live = search_item(500, repo="acme/api", title="FastAPI: add PostgreSQL health check")
         live["_repo"] = github_service.repo_stub_from_issue(live, language="python")
-        headers = {"Authorization": f"Bearer {create_access_token({'sub': str(uid)})}"}
+        headers = await auth_headers(uid)
         with (
             patch.object(
                 github_service, "fetch_live_issues_for_user", new=AsyncMock(return_value=[live])
@@ -332,7 +340,7 @@ class TestMatchesEndpoint:
 class TestSearchEndpoint:
     async def test_signed_in_search_on_real_rows(self, api):
         uid = await seed_user_and_issues()
-        headers = {"Authorization": f"Bearer {create_access_token({'sub': str(uid)})}"}
+        headers = await auth_headers(uid)
         with patch.object(
             github_service, "search_issues_free_text", new=AsyncMock(return_value={"items": []})
         ):
@@ -346,7 +354,7 @@ class TestSearchEndpoint:
 
     async def test_saved_issue_survives_cleanup_and_is_listed(self, api):
         uid = await seed_user_and_issues()
-        headers = {"Authorization": f"Bearer {create_access_token({'sub': str(uid)})}"}
+        headers = await auth_headers(uid)
         assert api.post("/api/v1/issues/save/1", headers=headers).status_code == 200
         async with AsyncSessionLocal() as db:
             issue = (await db.execute(select(Issue).where(Issue.id == 1))).scalar_one()

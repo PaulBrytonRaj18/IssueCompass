@@ -150,9 +150,18 @@ def mock_session() -> AsyncMock:
 def auth_token() -> str:
     from app.routes.auth import create_access_token
 
-    return create_access_token({"sub": "1"})
+    return create_access_token({"sub": "1", "sid": "test-session"})
 
 
 @pytest.fixture
 def auth_headers(auth_token: str) -> dict:
     return {"Authorization": f"Bearer {auth_token}"}
+
+
+@pytest.fixture(autouse=True)
+def _reset_rate_limits():
+    """Rate-limit counters are process-wide; start every test from zero."""
+    from app.core.ratelimit import limiter
+
+    limiter.reset()
+    yield

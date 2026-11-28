@@ -4,8 +4,9 @@ A query is parsed into a ``SearchIntent`` (LLM when enabled, else the shared
 taxonomy), matched against indexed issues, topped up from GitHub search when
 the database has too few results, and ranked:
 
-    relevance = keyword match, blended with semantic similarity when the
-                query and the issue were embedded with the same model
+    relevance = reciprocal rank fusion of a full-text ranking (tsvector +
+                GIN, title weighted over body) and a vector ranking (pgvector,
+                same embedding model only), scaled to [0, 1]
     final     = relevance                         (anonymous)
               = 0.5 * relevance + 0.5 * fit       (signed in; fit is
                 scoring_service.score_issue, computed once)
@@ -16,9 +17,10 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.database import tune_vector_search
 from app.core.utils import parse_dt
 from app.models.models import Issue, Repository, User
 from app.services import ai_service, scoring_service, skill_service, taxonomy
@@ -65,7 +67,8 @@ LABEL_TERMS = {
 }
 
 PERSONAL_WEIGHT = 0.5
-SEMANTIC_WEIGHT = 0.4
+# Reciprocal rank fusion constant (60 is the value from the original RRF paper).
+RRF_K = 60
 
 _STOP_WORDS = {
     "the",
@@ -240,12 +243,11 @@ async def smart_search(
     if difficulty:
         intent.difficulty = difficulty
 
-    results = await _db_search(db=db, intent=intent, limit=max(limit + offset, 50))
+    results = await _db_search(
+        db=db, intent=intent, limit=max(limit + offset, 50), use_semantic=use_semantic
+    )
     if len(results) < limit + offset:
         results.extend(await _github_fallback(query, intent))
-
-    if use_semantic and results:
-        await _apply_semantic_relevance(results, intent)
 
     for r in results:
         r["relevance"] = r["match_score"]
@@ -272,44 +274,119 @@ def _language_condition(intent: SearchIntent):
     return or_(*[Repository.primary_language.ilike(n) for n in names])
 
 
-async def _db_search(
-    db: AsyncSession, intent: SearchIntent, limit: int = 100
-) -> List[Dict[str, Any]]:
-    conditions = [Issue.state == "open"]
-
+def _filter_conditions(intent: SearchIntent) -> list:
+    conditions = [Issue.state == "open", Repository.is_archived.is_(False)]
     if intent.languages:
         conditions.append(_language_condition(intent))
-
     if intent.difficulty == "beginner":
         conditions.append(or_(Issue.complexity_score < 0.35, Issue.is_good_first_issue.is_(True)))
     elif intent.difficulty == "advanced":
         conditions.append(Issue.complexity_score > 0.65)
-
     if "good_first" in intent.labels:
         conditions.append(Issue.is_good_first_issue.is_(True))
     if "help_wanted" in intent.labels:
         conditions.append(Issue.is_help_wanted.is_(True))
+    return conditions
 
-    # Non-language skills and keywords must appear in the title or body.
-    text_terms = [s for s in intent.skills if not taxonomy.is_language(s)] + intent.keywords
-    keyword_conditions = [
-        or_(Issue.title.ilike(f"%{kw}%"), Issue.body.ilike(f"%{kw}%")) for kw in text_terms
-    ]
-    if keyword_conditions:
-        conditions.append(or_(*keyword_conditions))
 
-    stmt = (
+def _fulltext_terms(intent: SearchIntent) -> List[str]:
+    """Words to search for: keywords and non-language skills (languages are filters)."""
+    terms = list(intent.keywords)
+    for skill in intent.skills:
+        if not taxonomy.is_language(skill):
+            terms.extend(taxonomy.tokenize(skill.replace("-", " ")))
+    return list(dict.fromkeys(t for t in terms if re.fullmatch(r"[a-z0-9+#.]+", t)))
+
+
+def _base_query(intent: SearchIntent):
+    return (
         select(Issue, Repository)
         .join(Repository, Issue.repository_id == Repository.id)
-        .where(and_(*conditions))
-        .order_by(Issue.updated_at.desc().nullslast())
+        .where(and_(*_filter_conditions(intent)))
+    )
+
+
+async def _fulltext_candidates(db: AsyncSession, intent: SearchIntent, limit: int) -> List[Any]:
+    terms = _fulltext_terms(intent)
+    if not terms:
+        return []
+    # websearch syntax: any term may match ("or"); ts_rank_cd ranks issues
+    # matching more terms, and title (weight A) over body (weight B), higher.
+    tsquery = func.websearch_to_tsquery("english", " or ".join(terms))
+    rank = func.ts_rank_cd(Issue.search_vector, tsquery)
+    stmt = (
+        _base_query(intent)
+        .where(Issue.search_vector.op("@@")(tsquery))
+        .order_by(rank.desc(), Issue.updated_at.desc().nullslast())
         .limit(limit)
     )
-    rows = (await db.execute(stmt)).fetchall()
+    return list((await db.execute(stmt)).all())
+
+
+async def _vector_candidates(db: AsyncSession, intent: SearchIntent, limit: int) -> List[Any]:
+    query_vector, model = await skill_service.query_to_vector(
+        expand_query(intent) or intent.raw_query
+    )
+    if query_vector is None:
+        return []
+    await tune_vector_search(db)
+    stmt = (
+        _base_query(intent)
+        .where(Issue.skill_vector.isnot(None), Issue.embedding_model == model)
+        .order_by(
+            Issue.skill_vector.cosine_distance(query_vector), Issue.updated_at.desc().nullslast()
+        )
+        .limit(limit)
+    )
+    return list((await db.execute(stmt)).all())
+
+
+def reciprocal_rank_fusion(rankings: List[List[int]], k: int = RRF_K) -> Dict[int, float]:
+    """Fuse ranked id lists; scores scaled so first place in every list = 1.0."""
+    if not rankings:
+        return {}
+    scores: Dict[int, float] = {}
+    for ranking in rankings:
+        for position, item_id in enumerate(ranking):
+            scores[item_id] = scores.get(item_id, 0.0) + 1.0 / (k + position + 1)
+    best = len(rankings) / (k + 1)
+    return {item_id: score / best for item_id, score in scores.items()}
+
+
+async def _db_search(
+    db: AsyncSession, intent: SearchIntent, limit: int = 100, use_semantic: bool = True
+) -> List[Dict[str, Any]]:
+    """Hybrid search: full-text and vector candidates fused by reciprocal rank."""
+    fulltext = await _fulltext_candidates(db, intent, limit)
+    vector = await _vector_candidates(db, intent, limit) if use_semantic else []
+
+    rows: Dict[int, tuple] = {}
+    rankings: List[List[int]] = []
+    for leg in (fulltext, vector):
+        if leg:
+            rankings.append([issue.id for issue, _ in leg])
+            for issue, repo in leg:
+                rows.setdefault(issue.id, (issue, repo))
+
+    if not rankings:
+        # Only filters (e.g. "rust beginner"): most recently active first.
+        stmt = _base_query(intent).order_by(Issue.updated_at.desc().nullslast()).limit(limit)
+        recent = list((await db.execute(stmt)).all())
+        rankings = [[issue.id for issue, _ in recent]]
+        rows = {issue.id: (issue, repo) for issue, repo in recent}
+
+    fused = reciprocal_rank_fusion(rankings)
+    in_fulltext = {issue.id for issue, _ in fulltext}
+    in_vector = {issue.id for issue, _ in vector}
 
     scored = []
-    for issue, repo in rows:
-        relevance = _keyword_relevance_score(issue, intent)
+    for issue_id, relevance in sorted(fused.items(), key=lambda kv: -kv[1])[:limit]:
+        issue, repo = rows[issue_id]
+        how = []
+        if issue_id in in_fulltext:
+            how.append("text match")
+        if issue_id in in_vector:
+            how.append("similar meaning")
         scored.append(
             {
                 "issue": issue,
@@ -318,7 +395,7 @@ async def _db_search(
                 "matching_skills": sorted(scoring_service.issue_skills(issue) & set(intent.skills))[
                     :5
                 ],
-                "why_matched": _generate_why(intent),
+                "why_matched": _generate_why(intent) + (f" ({' + '.join(how)})" if how else ""),
             }
         )
     return scored
@@ -421,27 +498,6 @@ def _keyword_relevance_score(issue: Issue, intent: SearchIntent) -> float:
         if _contains_phrase(text, intent.difficulty):
             score += 0.5
     return score / total if total > 0 else 0.3
-
-
-async def _apply_semantic_relevance(results: List[Dict[str, Any]], intent: SearchIntent) -> None:
-    query_vector, query_model = await skill_service.query_to_vector(
-        expand_query(intent) or intent.raw_query
-    )
-    if query_vector is None:
-        return
-    for r in results:
-        issue = r["issue"]
-        sim = scoring_service.semantic_factor(
-            query_vector,
-            query_model,
-            getattr(issue, "skill_vector", None),
-            getattr(issue, "embedding_model", None),
-        )
-        if sim is None:
-            continue
-        r["match_score"] = round(
-            (1 - SEMANTIC_WEIGHT) * r["match_score"] + SEMANTIC_WEIGHT * sim, 4
-        )
 
 
 def _generate_why(intent: SearchIntent) -> str:

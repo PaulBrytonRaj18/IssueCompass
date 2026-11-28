@@ -40,6 +40,10 @@ MISSING_DATA_PENALTY = 0.3
 
 IDEAL_COMPLEXITY = {"beginner": 0.25, "intermediate": 0.5, "advanced": 0.75}
 
+# Skill overlap when only the repository language (not the issue's own
+# skills) matches the user.
+LANGUAGE_ONLY_CAP = 0.6
+
 QUALITY_STRONG = 0.75
 QUALITY_GOOD = 0.55
 
@@ -110,6 +114,10 @@ def semantic_factor(user_vector, user_model, issue_vector, issue_model) -> Optio
         return None
     if not user_model or user_model != issue_model:
         return None
+    # An all-zero vector (no recognised skills in the text) carries no
+    # information: unknown, not "dissimilar".
+    if not np.any(np.asarray(user_vector)) or not np.any(np.asarray(issue_vector)):
+        return None
     return _clamp(cosine_similarity(user_vector, issue_vector))
 
 
@@ -134,10 +142,11 @@ def skill_overlap_factor(
     lang_match = None if lang is None else (1.0 if lang in user_set else 0.0)
     if lang is not None and lang in user_set and lang not in matched:
         matched.insert(0, lang)
-    if coverage is None and lang_match is None:
-        return None, matched
     if coverage is None:
-        return lang_match, matched
+        if lang_match is None:
+            return None, matched
+        # Only the repository language is known: same ecosystem, weak evidence.
+        return LANGUAGE_ONLY_CAP * lang_match, matched
     if lang_match is None:
         return coverage, matched
     return 0.6 * coverage + 0.4 * lang_match, matched

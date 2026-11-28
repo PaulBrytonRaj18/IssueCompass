@@ -75,7 +75,6 @@ services:
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:3000}
       METRICS_API_KEY: ${METRICS_API_KEY:-}
       ADMIN_GITHUB_USERNAMES: ${ADMIN_GITHUB_USERNAMES:-}
-      COOKIE_SECURE: ${COOKIE_SECURE:-false}
     ports:
       - "8000:8000"
     networks:

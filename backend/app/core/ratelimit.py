@@ -1,14 +1,21 @@
-"""Centralized rate limiting configuration for IssueCompass.
+"""Rate limiting shared by all workers (Redis), failing open to memory.
 
-Provides tiered rate limits:
-  - DEFAULT: 60 requests/minute for most endpoints
-  - STRICT:  10 requests/minute for expensive/AI endpoints
-  - AUTH:    5 requests/minute for auth endpoints
+* Storage: Redis at REDIS_URL, so every Gunicorn worker and instance shares
+  one counter. If Redis is unreachable, limits fall back to per-process
+  memory until it comes back (``in_memory_fallback_enabled``), and storage
+  errors never fail a request (``swallow_errors``).
+* Key: the signed-in user's id, otherwise the client IP. The IP comes from
+  ``request.client``, which ProxyHeadersMiddleware sets from
+  X-Forwarded-For only when the connection comes from TRUSTED_PROXY_IPS,
+  so clients can't pick their own IP by sending the header.
+* Defaults: DEFAULT_LIMIT on every endpoint (applied by the middleware),
+  tighter per-endpoint limits via ``@limiter.limit``. Counters are per
+  endpoint, not per URL, so /issues/save/1 and /issues/save/2 share one.
 """
 
 import logging
 
-import jwt as jose_jwt
+import jwt
 from fastapi import Request
 from slowapi import Limiter
 
@@ -18,73 +25,56 @@ logger = logging.getLogger(__name__)
 
 settings = get_settings()
 
+DEFAULT_LIMIT = "60/minute"
 
-def _resolve_storage_uri() -> str:
-    """Return a storage URI for rate limiting.
 
-    Uses in-memory storage — the `limits` library used by SlowAPI
-    does not gracefully handle Redis connection errors at runtime,
-    and switching to `memory://` eliminates that class of outage.
-
-    NOTE: In-memory rate limiting is PER-WORKER-PROCESS. With 2+ gunicorn
-    workers, each worker maintains its own counter, so a user can exhaust
-    their limit on worker A and get a fresh 60 requests on worker B.
-    This is an accepted trade-off for stability over strict enforcement.
-    For strict rate enforcement, use local Redis (docker-compose) which
-    falls through to the Redis-backed storage path below.
-
-    The Redis-backed cache in `app.core.cache` still handles caching
-    independently and degrades gracefully on its own.
-    """
-    raw = settings.REDIS_URL
-    if raw.startswith(("redis://", "rediss://")):
-        remote_hosts = ("localhost", "127.0.0.1", "0.0.0.0", "redis")
-        host = raw.split("@")[-1].split(":")[0] if "@" in raw else raw.split("://")[1].split(":")[0]
-        if host not in remote_hosts:
-            logger.info(
-                "Rate limiting using in-memory storage (Redis host %s is remote; "
-                "the `limits` library does not handle connection errors gracefully). "
-                "Redis is still used for caching.",
-                host,
-            )
-            return "memory://"
-        return raw
-    if raw and not raw.startswith("memory://"):
-        logger.warning(
-            "REDIS_URL has unsupported scheme for rate limiting "
-            "(expected redis:// or rediss://, got %s). "
-            "Falling back to in-memory rate limiting.",
-            raw.split("://")[0] if "://" in raw else "none",
-        )
+def _storage_uri() -> str:
+    url = settings.REDIS_URL
+    if url.startswith(("redis://", "rediss://")):
+        return url
+    logger.warning("Rate limiting uses per-process memory (REDIS_URL is not a redis:// URL)")
     return "memory://"
 
 
 def rate_limit_key(request: Request) -> str:
-    """Rate-limit by user ID (from JWT) when authenticated, else by client IP."""
+    """User id from a valid bearer token, else the (proxy-resolved) client IP."""
     auth_header = request.headers.get("Authorization", "")
     if auth_header.startswith("Bearer "):
         try:
-            payload = jose_jwt.decode(
+            claims = jwt.decode(
                 auth_header[7:], settings.SECRET_KEY, algorithms=[settings.ALGORITHM]
             )
-            user_id = payload.get("sub")
-            if user_id:
-                return f"user:{user_id}"
-        except Exception:
+            if claims.get("sub"):
+                return f"user:{claims['sub']}"
+        except jwt.PyJWTError:
             pass
-    real_ip = request.headers.get("X-Real-IP")
-    if real_ip:
-        return f"ip:{real_ip}"
-    forwarded = request.headers.get("X-Forwarded-For")
-    if forwarded:
-        return f"ip:{forwarded.split(',')[0].strip()}"
-    if request.client:
-        return f"ip:{request.client.host}"
-    return "ip:unknown"
+    return f"ip:{request.client.host if request.client else 'unknown'}"
 
 
 limiter = Limiter(
     key_func=rate_limit_key,
-    default_limits=["60/minute"],
-    storage_uri=_resolve_storage_uri(),
+    default_limits=[DEFAULT_LIMIT],
+    storage_uri=_storage_uri(),
+    storage_options={"socket_connect_timeout": 0.5, "socket_timeout": 0.5},  # type: ignore[dict-item]
+    in_memory_fallback_enabled=True,
+    swallow_errors=True,
+    key_prefix=f"{settings.REDIS_PREFIX}rl",
+    key_style="endpoint",
+    headers_enabled=False,
 )
+
+
+async def enforce_default_limit(request: Request) -> None:
+    """App-wide dependency applying DEFAULT_LIMIT to endpoints without their own.
+
+    slowapi's middleware finds endpoints by scanning ``app.routes``, which
+    misses routes inside FastAPI's included routers, so defaults were never
+    applied. A dependency runs after routing and knows the endpoint.
+    """
+    handler = request.scope.get("endpoint")
+    if handler is None or getattr(request.state, "_rate_limiting_complete", False):
+        return
+    name = f"{handler.__module__}.{handler.__name__}"
+    if name in limiter._route_limits or name in limiter._exempt_routes:
+        return  # decorated endpoints are checked by their decorator
+    limiter._check_request_limit(request, handler, True)
