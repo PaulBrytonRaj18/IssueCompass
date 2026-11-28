@@ -83,7 +83,8 @@ async def test_skill_fingerprint_to_vector_output_shape():
         "total_repos": 2,
         "total_stars_received": 0,
     }
-    vec = await skill_fingerprint_to_vector(fp)
+    vec, model = await skill_fingerprint_to_vector(fp)
+    assert model == "hash-v2"
     assert len(vec) == 128
     assert all(isinstance(v, float) for v in vec)
     import numpy as np
@@ -93,7 +94,7 @@ async def test_skill_fingerprint_to_vector_output_shape():
 
 
 async def test_issue_text_to_vector_output_shape():
-    vec = await issue_text_to_vector(
+    vec, _ = await issue_text_to_vector(
         "Add Python support", "We need to support python 3.11", ["enhancement"]
     )
     assert len(vec) == 128
@@ -104,7 +105,7 @@ async def test_issue_text_to_vector_output_shape():
 
 
 async def test_issue_text_to_vector_with_none_labels():
-    vec = await issue_text_to_vector("title", "body", None)
+    vec, _ = await issue_text_to_vector("title", "body", None)
     assert len(vec) == 128
 
 

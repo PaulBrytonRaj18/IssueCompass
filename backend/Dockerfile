@@ -35,7 +35,7 @@ EXPOSE 8000
 USER app
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD python -c "import http.client; conn=http.client.HTTPConnection('localhost', ${PORT:-8000}); conn.request('GET', '/health'); resp=conn.getresponse(); exit(0 if resp.status==200 else 1)"
+    CMD python -c "import http.client; conn=http.client.HTTPConnection('localhost', ${PORT:-8000}); conn.request('GET', '/health/live'); resp=conn.getresponse(); exit(0 if resp.status==200 else 1)"
 
 CMD python -m scripts.db_reconcile 2>&1 && alembic upgrade head 2>&1 && exec gunicorn main:app \
     --worker-class uvicorn.workers.UvicornWorker \

@@ -14,7 +14,7 @@ import type { MatchedIssue } from "@/lib/types";
 const LANGUAGES = ["All", "Python", "JavaScript", "TypeScript", "Go", "Rust", "Java"];
 
 export default function TrendingPage() {
-  const { data: session, status } = useSession();
+  const { status } = useSession();
   const router = useRouter();
 
   const [language, setLanguage] = useState("All");
@@ -106,7 +106,7 @@ export default function TrendingPage() {
         {!isLoading && matches.length > 0 && (
           <div className="space-y-3">
             {matches.map((match: MatchedIssue, i: number) => (
-              <IssueCard key={`${match.issue.id}-${i}`} match={match} index={i} />
+              <IssueCard key={`${match.issue.github_id}-${i}`} match={match} index={i} />
             ))}
           </div>
         )}

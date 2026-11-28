@@ -18,6 +18,13 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# An explicit `shell: bash` runs steps with `-eo pipefail`. The implicit
+# default is plain `bash -e`, where `cmd | tail` reports tail's exit code and
+# hides failures in cmd.
+defaults:
+  run:
+    shell: bash
+
 # ────────────────────────────────────────────────────────────
 # PRE-FLIGHT: Environment validation
 # ────────────────────────────────────────────────────────────
@@ -145,7 +152,7 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Run tests
-        run: python -m pytest tests/ -v --tb=short --no-header 2>&1 | tail -50
+        run: python -m pytest tests/ -q --tb=short --no-header
         env:
           DATABASE_URL: postgresql://ci:ci@localhost:5432/ci
           DB_SSL_MODE: disable
@@ -239,6 +246,55 @@ jobs:
 
       - name: 7/7 — Runtime DB Validation (asyncpg connectivity)
         run: python -m scripts.ci_db_check runtime
+
+  # ────────────────────────────────────────────────────────────
+  # BACKEND INTEGRATION: real PostgreSQL + pgvector (no secrets needed)
+  # ────────────────────────────────────────────────────────────
+  backend-integration:
+    name: Backend Integration Tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: issuecompass
+          POSTGRES_PASSWORD: issuecompass
+          POSTGRES_DB: issuecompass_test
+        options: >-
+          --health-cmd "pg_isready -U issuecompass"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run integration tests (migrates the database first)
+        run: python -m pytest tests/integration -q --tb=short --no-header
+        env:
+          INTEGRATION_DATABASE_URL: postgresql://issuecompass:issuecompass@localhost:5432/issuecompass_test
+          DB_SSL_MODE: disable
+
+      - name: Migration downgrade/upgrade round trip
+        run: |
+          alembic downgrade 0004
+          alembic upgrade head
+        env:
+          DATABASE_URL: postgresql://issuecompass:issuecompass@localhost:5432/issuecompass_test
+          DB_SSL_MODE: disable
 
   # ────────────────────────────────────────────────────────────
   # STARTUP VALIDATION: Boot FastAPI, hit /health
@@ -412,7 +468,7 @@ jobs:
             fi
             if [ $i -eq 60 ]; then
               echo "::error::Container failed to start within 60 seconds"
-              docker logs issuecompass-ci 2>&1 | tail -50
+              docker logs issuecompass-ci 2>&1 | tail -50 || true
               docker stop issuecompass-ci 2>/dev/null || true
               docker rm issuecompass-ci 2>/dev/null || true
               exit 1
@@ -438,7 +494,7 @@ jobs:
         if: always()
         run: |
           echo "=== Container logs ==="
-          docker logs issuecompass-ci 2>&1 | tail -30
+          docker logs issuecompass-ci 2>&1 | tail -30 || true
 
       - name: Cleanup container
         if: always()
@@ -458,6 +514,7 @@ jobs:
       - backend-lint
       - frontend
       - backend-test
+      - backend-integration
       - db-validate
       - startup-validate
       - docker-validate
@@ -469,6 +526,7 @@ jobs:
           echo "========================================="
           echo " env-check:          OK"
           echo " backend-lint:       OK"
+          echo " backend-integration: OK"
           echo " frontend:           OK"
           echo " backend-test:       OK"
           echo " db-validate:        OK"

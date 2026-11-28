@@ -16,6 +16,7 @@ import socket
 from uuid import uuid4
 
 import asyncpg
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
 from sqlalchemy.pool import NullPool
@@ -29,6 +30,7 @@ settings = get_settings()
 DATABASE_URL = settings.DATABASE_URL
 if "+asyncpg" not in DATABASE_URL:
     DATABASE_URL = DATABASE_URL.replace("postgresql://", "postgresql+asyncpg://")
+
 
 # ── Connection arguments (PgBouncer-safe) ─────────────────────────────
 # asyncpg consumes statement_cache_size. prepared_statement_cache_size and
@@ -73,44 +75,6 @@ else:
     _pool_kwargs = {"pool_pre_ping": True}
     _pool_label = "NullPool"
 
-# ── DNS diagnostics at startup ───────────────────────────
-_db_host = (
-    settings.DATABASE_URL.split("@")[-1].split(":")[0]
-    if "@" in settings.DATABASE_URL
-    else "unknown"
-)
-try:
-    _addrs = socket.getaddrinfo(
-        _db_host,
-        5432,
-        socket.AF_UNSPEC,
-        socket.SOCK_STREAM,
-    )
-    _has_ipv4 = any(a[0] == socket.AF_INET for a in _addrs)
-    _has_ipv6 = any(a[0] == socket.AF_INET6 for a in _addrs)
-    logger.info(
-        "DB_DNS: %s → %d address(es) [v4=%s v6=%s]",
-        _db_host,
-        len(_addrs),
-        _has_ipv4,
-        _has_ipv6,
-    )
-    for a in _addrs:
-        family = "IPv6" if a[0] == socket.AF_INET6 else "IPv4"
-        logger.info("DB_DNS:   %s %s", family, a[4][0])
-    if not _has_ipv4:
-        logger.warning(
-            "DB_DNS: %s has no IPv4 A record — fails on IPv4-only networks",
-            _db_host,
-        )
-    if not _has_ipv6:
-        logger.warning(
-            "DB_DNS: %s has no IPv6 AAAA record — fails on IPv6-only networks",
-            _db_host,
-        )
-except Exception as _dns_err:
-    logger.warning("DB_DNS: could not resolve %s: %s", _db_host, _dns_err)
-
 
 # Log connection target with credentials masked
 def _mask_db_url(raw: str) -> str:
@@ -145,6 +109,46 @@ AsyncSessionLocal = async_sessionmaker(
     autocommit=False,
     autoflush=False,
 )
+
+
+def log_dns_diagnostics() -> None:
+    """Log how the database host resolves (IPv4/IPv6). Called at app startup."""
+    _db_host = (
+        settings.DATABASE_URL.split("@")[-1].split(":")[0]
+        if "@" in settings.DATABASE_URL
+        else "unknown"
+    )
+    try:
+        _addrs = socket.getaddrinfo(
+            _db_host,
+            5432,
+            socket.AF_UNSPEC,
+            socket.SOCK_STREAM,
+        )
+        _has_ipv4 = any(a[0] == socket.AF_INET for a in _addrs)
+        _has_ipv6 = any(a[0] == socket.AF_INET6 for a in _addrs)
+        logger.info(
+            "DB_DNS: %s → %d address(es) [v4=%s v6=%s]",
+            _db_host,
+            len(_addrs),
+            _has_ipv4,
+            _has_ipv6,
+        )
+        for a in _addrs:
+            family = "IPv6" if a[0] == socket.AF_INET6 else "IPv4"
+            logger.info("DB_DNS:   %s %s", family, a[4][0])
+        if not _has_ipv4:
+            logger.warning(
+                "DB_DNS: %s has no IPv4 A record — fails on IPv4-only networks",
+                _db_host,
+            )
+        if not _has_ipv6:
+            logger.warning(
+                "DB_DNS: %s has no IPv6 AAAA record — fails on IPv6-only networks",
+                _db_host,
+            )
+    except Exception as _dns_err:
+        logger.warning("DB_DNS: could not resolve %s: %s", _db_host, _dns_err)
 
 
 class Base(DeclarativeBase):
@@ -197,3 +201,26 @@ async def get_pool_status() -> dict:
             "status": "pooled",
         }
     return {"poolclass": "NullPool", "status": "no-pool"}
+
+
+async def tune_vector_search(session: AsyncSession, ef_search: int = 100) -> None:
+    """Tune pgvector's HNSW search for the current transaction.
+
+    A larger ``ef_search`` (default 40) keeps enough candidates when SQL
+    filters (language, labels) remove many neighbours. On pgvector >= 0.8,
+    iterative scans keep searching until enough rows pass the filters.
+    Each setting runs in a savepoint so an older pgvector can't abort the
+    transaction. SET LOCAL is transaction-scoped, so it is safe with
+    PgBouncer transaction pooling.
+    """
+    if not isinstance(session, AsyncSession):
+        return
+    for statement in (
+        f"SET LOCAL hnsw.ef_search = {int(ef_search)}",
+        "SET LOCAL hnsw.iterative_scan = relaxed_order",
+    ):
+        try:
+            async with session.begin_nested():
+                await session.execute(text(statement))
+        except Exception:
+            pass

@@ -1,146 +1,95 @@
-import secrets
-from datetime import datetime, timedelta, timezone
-from typing import Optional
+from datetime import datetime, timezone
 
-import jwt
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core import security
 from app.core.cache import cache_delete, cache_get, cache_set
-from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.dependencies import get_current_user
 from app.core.ratelimit import limiter
+from app.core.security import create_access_token  # noqa: F401  (re-export)
 from app.models.models import User
-from app.schemas.schemas import GitHubUserData, TokenResponse, UserPublic
+from app.schemas.schemas import (
+    GitHubTokenExchange,
+    LogoutRequest,
+    RefreshRequest,
+    TokenResponse,
+    UserPublic,
+)
+from app.services import github_service
 
 router = APIRouter(prefix="/auth", tags=["auth"])
-settings = get_settings()
-
-TOKEN_COOKIE_NAME = "ic_token"
 
 
-class AuthStateResponse(BaseModel):
-    state: str
-
-
-def _set_token_cookie(response: Response, token: str, request: Request | None = None) -> None:
-    max_age = settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60
-    # Only set Secure if the request came over HTTPS.
-    # Browsers reject Secure cookies on http://localhost, which breaks local dev entirely.
-    is_secure = settings.COOKIE_SECURE and (request is None or request.url.scheme == "https")
-    response.set_cookie(
-        key=TOKEN_COOKIE_NAME,
-        value=token,
-        max_age=max_age,
-        httponly=True,
-        samesite="strict",
-        secure=is_secure,
-        path="/",
+def _token_response(tokens: security.IssuedTokens, user: User) -> TokenResponse:
+    return TokenResponse(
+        access_token=tokens.access_token,
+        refresh_token=tokens.refresh_token,
+        expires_in=tokens.expires_in,
+        token_type="bearer",
+        user=UserPublic.model_validate(user),
     )
-
-
-def _unset_token_cookie(response: Response) -> None:
-    response.delete_cookie(
-        key=TOKEN_COOKIE_NAME,
-        path="/",
-    )
-
-
-def create_access_token(data: dict, expires_delta: Optional[timedelta] = None):
-    to_encode = data.copy()
-    expire = datetime.now(timezone.utc) + (
-        expires_delta or timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
-    )
-    to_encode.update({"exp": expire})
-    return jwt.encode(to_encode, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
-
-
-@router.get("/state", response_model=AuthStateResponse)
-@limiter.limit("30/minute")
-async def get_auth_state(request: Request):
-    """Generate a short-lived signed state token for OAuth CSRF protection."""
-    state_data = {
-        "purpose": "auth_state",
-        "exp": datetime.now(timezone.utc) + timedelta(minutes=5),
-        "jti": secrets.token_urlsafe(16),
-    }
-    state = jwt.encode(state_data, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
-    return AuthStateResponse(state=state)
 
 
 @router.post("/github/callback", response_model=TokenResponse)
-@limiter.limit("10/minute")
+# All sign-ins arrive from the NextAuth server's IP, so the per-IP limit is
+# generous; every call also needs a token GitHub accepts.
+@limiter.limit("120/minute")
 async def github_callback(
     request: Request,
-    github_data: GitHubUserData,
-    x_auth_state: Optional[str] = Header(None),
+    body: GitHubTokenExchange,
     db: AsyncSession = Depends(get_db),
 ):
     """
-    Called by the Next.js frontend after GitHub OAuth completes.
-    Creates or updates the user, returns a JWT.
-    """
-    if x_auth_state:
-        try:
-            state_payload = jwt.decode(
-                x_auth_state, settings.SECRET_KEY, algorithms=[settings.ALGORITHM]
-            )
-            if state_payload.get("purpose") != "auth_state":
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Invalid auth state",
-                )
-        except jwt.PyJWTError:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Invalid or expired auth state. Please sign in again.",
-            )
+    Exchange a GitHub OAuth access token for an IssueCompass session.
 
-    result = await db.execute(select(User).where(User.github_id == github_data.github_id))
+    Called server-to-server by NextAuth after the GitHub OAuth flow. The
+    token is checked against GitHub's /user endpoint and the account is
+    created or updated from GitHub's answer, so a client cannot claim
+    someone else's identity.
+    """
+    try:
+        profile = await github_service.verify_oauth_token(body.github_access_token)
+    except github_service.InvalidGitHubTokenError:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="GitHub rejected the access token. Please sign in again.",
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Could not verify the sign-in with GitHub. Try again shortly.",
+        ) from exc
+
+    github_id = int(profile["id"])
+    result = await db.execute(select(User).where(User.github_id == github_id))
     user = result.scalar_one_or_none()
 
-    if user:
-        user.github_avatar_url = github_data.github_avatar_url
-        user.github_name = github_data.github_name
-        user.github_bio = github_data.github_bio
-        user.public_repos = github_data.public_repos
-        user.followers = github_data.followers
-        user.last_login = datetime.now(timezone.utc)
-    else:
-        user = User(
-            github_id=github_data.github_id,
-            github_username=github_data.github_username,
-            github_avatar_url=github_data.github_avatar_url,
-            github_name=github_data.github_name,
-            github_bio=github_data.github_bio,
-            email=github_data.email,
-            public_repos=github_data.public_repos,
-            followers=github_data.followers,
-        )
+    if user is None:
+        user = User(github_id=github_id)
         db.add(user)
 
+    user.github_username = profile["login"]
+    user.github_avatar_url = profile.get("avatar_url")
+    user.github_name = profile.get("name")
+    user.github_bio = profile.get("bio")
+    user.github_location = profile.get("location")
+    user.github_blog = profile.get("blog")
+    if profile.get("email"):
+        user.email = profile["email"]
+    user.public_repos = profile.get("public_repos") or 0
+    user.followers = profile.get("followers") or 0
+    user.last_login = datetime.now(timezone.utc)
+
+    await db.flush()
+    tokens = await security.start_session(db, user.id)
     await db.commit()
     await db.refresh(user)
 
     await cache_delete(f"auth:me:{user.id}")
-
-    access_token = create_access_token({"sub": str(user.id)})
-
-    resp = TokenResponse(
-        access_token=access_token,
-        token_type="bearer",
-        user=UserPublic.model_validate(user),
-    )
-    response = Response(
-        content=resp.model_dump_json(),
-        media_type="application/json",
-        status_code=200,
-    )
-    _set_token_cookie(response, access_token, request)
-    return response
+    return _token_response(tokens, user)
 
 
 @router.get("/me", response_model=UserPublic)
@@ -164,27 +113,45 @@ async def get_me(
 
 
 @router.post("/refresh", response_model=TokenResponse)
+@limiter.limit("120/minute")
 async def refresh_token(
     request: Request,
-    current_user: User = Depends(get_current_user),
+    body: RefreshRequest,
     db: AsyncSession = Depends(get_db),
 ):
-    """Refresh the access token. Returns a new JWT."""
-    current_user.last_login = datetime.now(timezone.utc)
+    """
+    Exchange a refresh token for a new access token and a new refresh token.
+
+    Each refresh token works once. Replaying a used one (outside a 30 s
+    grace window for parallel refreshes) revokes the whole session.
+    """
+    try:
+        tokens = await security.rotate_refresh_token(db, body.refresh_token)
+    except security.InvalidRefreshTokenError:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Your session has ended. Please sign in again.",
+        )
+    user_id = int(security.decode_access_token(tokens.access_token)["sub"])
+    user = (await db.execute(select(User).where(User.id == user_id))).scalar_one()
+    user.last_login = datetime.now(timezone.utc)
     await db.commit()
-    new_token = create_access_token({"sub": str(current_user.id)})
+    return _token_response(tokens, user)
 
-    await cache_delete(f"auth:me:{current_user.id}")
 
-    resp = TokenResponse(
-        access_token=new_token,
-        token_type="bearer",
-        user=UserPublic.model_validate(current_user),
-    )
-    response = Response(
-        content=resp.model_dump_json(),
-        media_type="application/json",
-        status_code=200,
-    )
-    _set_token_cookie(response, new_token, request)
-    return response
+@router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
+@limiter.limit("60/minute")
+async def logout(
+    request: Request,
+    body: LogoutRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """End a session: its refresh token stops working and its access tokens are rejected.
+
+    Always answers 204, so it can't be used to probe which tokens exist.
+    """
+    session_id = await security.session_for_refresh_token(db, body.refresh_token)
+    if session_id:
+        await security.revoke_session(db, session_id, "logout")
+        await db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

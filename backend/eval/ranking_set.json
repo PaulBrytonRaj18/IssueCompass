@@ -1,0 +1,1521 @@
+{
+ "version": 1,
+ "grading": "0=irrelevant/unusable, 1=marginal, 2=good, 3=excellent fit (stack, difficulty, live repo). Hand-labelled; not derived from the scoring code.",
+ "cases": [
+  {
+   "id": "py-backend-beginner",
+   "description": "Python/FastAPI developer, 4 repos, first contributions",
+   "profile": {
+    "languages": {
+     "python": 0.85,
+     "html": 0.15
+    },
+    "topics": [
+     "fastapi",
+     "api"
+    ],
+    "top_skills": [
+     "python",
+     "fastapi",
+     "postgresql",
+     "api"
+    ],
+    "experience_level": "beginner",
+    "total_repos": 4
+   },
+   "issues": [
+    {
+     "id": 1,
+     "title": "Add pagination to the /users endpoint",
+     "body": "FastAPI route returns all rows; add limit/offset.",
+     "labels": [
+      "good first issue"
+     ],
+     "required_skills": {
+      "skills": [
+       "fastapi",
+       "api"
+      ],
+      "complexity": 0.25
+     },
+     "repo": {
+      "primary_language": "Python",
+      "stars": 12000,
+      "forks": 40,
+      "pushed_days": 1,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 3,
+     "note": "exact stack, beginner, popular active repo"
+    },
+    {
+     "id": 2,
+     "title": "Document dependency overrides in testing guide",
+     "body": "FastAPI docs page missing example",
+     "labels": [
+      "good first issue",
+      "documentation"
+     ],
+     "required_skills": {
+      "skills": [
+       "fastapi"
+      ],
+      "complexity": 0.2
+     },
+     "repo": {
+      "primary_language": "Python",
+      "stars": 70000,
+      "forks": 40,
+      "pushed_days": 1,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 3,
+     "note": ""
+    },
+    {
+     "id": 3,
+     "title": "Fix typo in SQLAlchemy session docs",
+     "body": "",
+     "labels": [
+      "good first issue",
+      "docs"
+     ],
+     "required_skills": {
+      "skills": [
+       "orm"
+      ],
+      "complexity": 0.15
+     },
+     "repo": {
+      "primary_language": "Python",
+      "stars": 9000,
+      "forks": 40,
+      "pushed_days": 2,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 2,
+     "note": "python, easy, adjacent skill"
+    },
+    {
+     "id": 4,
+     "title": "Return 422 instead of 500 for invalid UUID path params",
+     "body": "",
+     "labels": [
+      "good first issue"
+     ],
+     "required_skills": {
+      "skills": [
+       "fastapi",
+       "api"
+      ],
+      "complexity": 0.3
+     },
+     "repo": {
+      "primary_language": "Python",
+      "stars": 3000,
+      "forks": 40,
+      "pushed_days": 4,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 3,
+     "note": ""
+    },
+    {
+     "id": 5,
+     "title": "Rewrite async connection pool for PgBouncer",
+     "body": "",
+     "labels": [
+      "help wanted"
+     ],
+     "required_skills": {
+      "skills": [
+       "postgresql",
+       "python"
+      ],
+      "complexity": 0.85
+     },
+     "repo": {
+      "primary_language": "Python",
+      "stars": 5000,
+      "forks": 40,
+      "pushed_days": 3,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 1,
+     "note": "right stack, far too hard"
+    },
+    {
+     "id": 6,
+     "title": "Add Django admin filter for status field",
+     "body": "",
+     "labels": [
+      "good first issue"
+     ],
+     "required_skills": {
+      "skills": [
+       "django"
+      ],
+      "complexity": 0.3
+     },
+     "repo": {
+      "primary_language": "Python",
+      "stars": 4000,
+      "forks": 40,
+      "pushed_days": 6,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 2,
+     "note": "python web, different framework"
+    },
+    {
+     "id": 7,
+     "title": "Implement borrow-checked arena allocator",
+     "body": "",
+     "labels": [
+      "help wanted"
+     ],
+     "required_skills": {
+      "skills": [
+       "rust"
+      ],
+      "complexity": 0.9
+     },
+     "repo": {
+      "primary_language": "Rust",
+      "stars": 20000,
+      "forks": 40,
+      "pushed_days": 5,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 0,
+     "note": ""
+    },
+    {
+     "id": 8,
+     "title": "Fix flaky React date picker test",
+     "body": "",
+     "labels": [
+      "good first issue"
+     ],
+     "required_skills": {
+      "skills": [
+       "react",
+       "typescript"
+      ],
+      "complexity": 0.4
+     },
+     "repo": {
+      "primary_language": "TypeScript",
+      "stars": 8000,
+      "forks": 40,
+      "pushed_days": 5,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 0,
+     "note": ""
+    },
+    {
+     "id": 9,
+     "title": "Add pagination helper",
+     "body": "",
+     "labels": [
+      "good first issue"
+     ],
+     "required_skills": {
+      "skills": [
+       "fastapi",
+       "api"
+      ],
+      "complexity": 0.25
+     },
+     "repo": {
+      "primary_language": "Python",
+      "stars": 500,
+      "forks": 40,
+      "pushed_days": 900,
+      "archived": true
+     },
+     "updated_days": 400,
+     "grade": 1,
+     "note": "perfect fit but archived"
+    },
+    {
+     "id": 10,
+     "title": "Support Python 3.13 in CI matrix",
+     "body": "",
+     "labels": [
+      "good first issue"
+     ],
+     "required_skills": {
+      "skills": [
+       "ci-cd",
+       "python"
+      ],
+      "complexity": 0.3
+     },
+     "repo": {
+      "primary_language": "Python",
+      "stars": 1500,
+      "forks": 40,
+      "pushed_days": 10,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 2,
+     "note": ""
+    },
+    {
+     "id": 11,
+     "title": "Translate README to Spanish",
+     "body": "",
+     "labels": [
+      "good first issue"
+     ],
+     "required_skills": {
+      "complexity": 0.1
+     },
+     "repo": {
+      "primary_language": "Python",
+      "stars": 300,
+      "forks": 40,
+      "pushed_days": 40,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 1,
+     "note": "no coding, low learning value"
+    },
+    {
+     "id": 12,
+     "title": "Kubernetes operator reconciliation loop leaks goroutines",
+     "body": "",
+     "labels": [
+      "help wanted"
+     ],
+     "required_skills": {
+      "skills": [
+       "kubernetes",
+       "go"
+      ],
+      "complexity": 0.85
+     },
+     "repo": {
+      "primary_language": "Go",
+      "stars": 15000,
+      "forks": 40,
+      "pushed_days": 5,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 0,
+     "note": ""
+    }
+   ]
+  },
+  {
+   "id": "ts-frontend-intermediate",
+   "description": "TypeScript/React developer, 12 repos",
+   "profile": {
+    "languages": {
+     "typescript": 0.6,
+     "javascript": 0.25,
+     "css": 0.15
+    },
+    "topics": [
+     "react",
+     "nextjs",
+     "tailwind"
+    ],
+    "top_skills": [
+     "typescript",
+     "react",
+     "nextjs",
+     "css",
+     "accessibility"
+    ],
+    "experience_level": "intermediate",
+    "total_repos": 12
+   },
+   "issues": [
+    {
+     "id": 1,
+     "title": "Keyboard navigation broken in Combobox",
+     "body": "",
+     "labels": [
+      "help wanted",
+      "a11y"
+     ],
+     "required_skills": {
+      "skills": [
+       "react",
+       "accessibility"
+      ],
+      "complexity": 0.5
+     },
+     "repo": {
+      "primary_language": "TypeScript",
+      "stars": 25000,
+      "forks": 40,
+      "pushed_days": 1,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 3,
+     "note": ""
+    },
+    {
+     "id": 2,
+     "title": "Migrate settings page to Next.js app router",
+     "body": "",
+     "labels": [
+      "help wanted"
+     ],
+     "required_skills": {
+      "skills": [
+       "nextjs",
+       "react"
+      ],
+      "complexity": 0.55
+     },
+     "repo": {
+      "primary_language": "TypeScript",
+      "stars": 6000,
+      "forks": 40,
+      "pushed_days": 2,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 3,
+     "note": ""
+    },
+    {
+     "id": 3,
+     "title": "Dark mode colors fail contrast in Tailwind preset",
+     "body": "",
+     "labels": [
+      "good first issue"
+     ],
+     "required_skills": {
+      "skills": [
+       "tailwind",
+       "css",
+       "accessibility"
+      ],
+      "complexity": 0.35
+     },
+     "repo": {
+      "primary_language": "TypeScript",
+      "stars": 4000,
+      "forks": 40,
+      "pushed_days": 5,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 2,
+     "note": ""
+    },
+    {
+     "id": 4,
+     "title": "Fix typo on landing page",
+     "body": "",
+     "labels": [
+      "good first issue"
+     ],
+     "required_skills": {
+      "skills": [
+       "html"
+      ],
+      "complexity": 0.1
+     },
+     "repo": {
+      "primary_language": "TypeScript",
+      "stars": 200,
+      "forks": 40,
+      "pushed_days": 30,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 1,
+     "note": "too trivial for intermediate"
+    },
+    {
+     "id": 5,
+     "title": "Add Vue 3 composition API example",
+     "body": "",
+     "labels": [
+      "good first issue"
+     ],
+     "required_skills": {
+      "skills": [
+       "vue"
+      ],
+      "complexity": 0.4
+     },
+     "repo": {
+      "primary_language": "TypeScript",
+      "stars": 9000,
+      "forks": 40,
+      "pushed_days": 3,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 1,
+     "note": "frontend, other framework"
+    },
+    {
+     "id": 6,
+     "title": "Server-side rendering hydration mismatch with dates",
+     "body": "",
+     "labels": [
+      "bug",
+      "help wanted"
+     ],
+     "required_skills": {
+      "skills": [
+       "react",
+       "nextjs"
+      ],
+      "complexity": 0.6
+     },
+     "repo": {
+      "primary_language": "TypeScript",
+      "stars": 110000,
+      "forks": 40,
+      "pushed_days": 1,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 3,
+     "note": ""
+    },
+    {
+     "id": 7,
+     "title": "Write Terraform module for S3 bucket policies",
+     "body": "",
+     "labels": [
+      "help wanted"
+     ],
+     "required_skills": {
+      "skills": [
+       "terraform",
+       "aws"
+      ],
+      "complexity": 0.5
+     },
+     "repo": {
+      "primary_language": "HCL",
+      "stars": 3000,
+      "forks": 40,
+      "pushed_days": 5,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 0,
+     "note": ""
+    },
+    {
+     "id": 8,
+     "title": "Port image decoder SIMD path to AVX-512",
+     "body": "",
+     "labels": [
+      "help wanted"
+     ],
+     "required_skills": {
+      "skills": [
+       "cpp",
+       "systems"
+      ],
+      "complexity": 0.95
+     },
+     "repo": {
+      "primary_language": "C++",
+      "stars": 12000,
+      "forks": 40,
+      "pushed_days": 5,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 0,
+     "note": ""
+    },
+    {
+     "id": 9,
+     "title": "React Native crash when opening camera on Android",
+     "body": "",
+     "labels": [
+      "bug"
+     ],
+     "required_skills": {
+      "skills": [
+       "react-native",
+       "android"
+      ],
+      "complexity": 0.6
+     },
+     "repo": {
+      "primary_language": "TypeScript",
+      "stars": 7000,
+      "forks": 40,
+      "pushed_days": 2,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 1,
+     "note": "react but mobile"
+    },
+    {
+     "id": 10,
+     "title": "Add Storybook stories for Button variants",
+     "body": "",
+     "labels": [
+      "good first issue"
+     ],
+     "required_skills": {
+      "skills": [
+       "react"
+      ],
+      "complexity": 0.3
+     },
+     "repo": {
+      "primary_language": "TypeScript",
+      "stars": 1500,
+      "forks": 40,
+      "pushed_days": 8,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 2,
+     "note": ""
+    },
+    {
+     "id": 11,
+     "title": "Upgrade webpack config to Vite",
+     "body": "",
+     "labels": [
+      "help wanted"
+     ],
+     "required_skills": {
+      "skills": [
+       "webpack",
+       "javascript"
+      ],
+      "complexity": 0.55
+     },
+     "repo": {
+      "primary_language": "JavaScript",
+      "stars": 2500,
+      "forks": 40,
+      "pushed_days": 12,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 2,
+     "note": ""
+    },
+    {
+     "id": 12,
+     "title": "Fix CSS grid layout in archived dashboard",
+     "body": "",
+     "labels": [
+      "good first issue"
+     ],
+     "required_skills": {
+      "skills": [
+       "css"
+      ],
+      "complexity": 0.3
+     },
+     "repo": {
+      "primary_language": "TypeScript",
+      "stars": 500,
+      "forks": 40,
+      "pushed_days": 1200,
+      "archived": true
+     },
+     "updated_days": 700,
+     "grade": 0,
+     "note": ""
+    }
+   ]
+  },
+  {
+   "id": "rust-systems-advanced",
+   "description": "Rust/C systems developer, 30 repos",
+   "profile": {
+    "languages": {
+     "rust": 0.7,
+     "c": 0.2,
+     "shell": 0.1
+    },
+    "topics": [
+     "cli",
+     "embedded",
+     "webassembly"
+    ],
+    "top_skills": [
+     "rust",
+     "c",
+     "linux",
+     "embedded",
+     "webassembly"
+    ],
+    "experience_level": "advanced",
+    "total_repos": 30
+   },
+   "issues": [
+    {
+     "id": 1,
+     "title": "Lock-free ring buffer for the async runtime",
+     "body": "",
+     "labels": [
+      "help wanted"
+     ],
+     "required_skills": {
+      "skills": [
+       "rust",
+       "systems"
+      ],
+      "complexity": 0.85
+     },
+     "repo": {
+      "primary_language": "Rust",
+      "stars": 26000,
+      "forks": 40,
+      "pushed_days": 1,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 3,
+     "note": ""
+    },
+    {
+     "id": 2,
+     "title": "Add no_std support to the parser crate",
+     "body": "",
+     "labels": [
+      "help wanted",
+      "enhancement"
+     ],
+     "required_skills": {
+      "skills": [
+       "rust",
+       "embedded"
+      ],
+      "complexity": 0.75
+     },
+     "repo": {
+      "primary_language": "Rust",
+      "stars": 4000,
+      "forks": 40,
+      "pushed_days": 3,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 3,
+     "note": ""
+    },
+    {
+     "id": 3,
+     "title": "WASI target fails to link with wasm-ld 18",
+     "body": "",
+     "labels": [
+      "bug",
+      "help wanted"
+     ],
+     "required_skills": {
+      "skills": [
+       "webassembly",
+       "rust"
+      ],
+      "complexity": 0.7
+     },
+     "repo": {
+      "primary_language": "Rust",
+      "stars": 15000,
+      "forks": 40,
+      "pushed_days": 2,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 3,
+     "note": ""
+    },
+    {
+     "id": 4,
+     "title": "Fix typo in CONTRIBUTING.md",
+     "body": "",
+     "labels": [
+      "good first issue",
+      "docs"
+     ],
+     "required_skills": {
+      "skills": [],
+      "complexity": 0.05
+     },
+     "repo": {
+      "primary_language": "Rust",
+      "stars": 26000,
+      "forks": 40,
+      "pushed_days": 1,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 0,
+     "note": "trivial for an advanced dev"
+    },
+    {
+     "id": 5,
+     "title": "Add --json flag to CLI output",
+     "body": "",
+     "labels": [
+      "good first issue"
+     ],
+     "required_skills": {
+      "skills": [
+       "rust"
+      ],
+      "complexity": 0.25
+     },
+     "repo": {
+      "primary_language": "Rust",
+      "stars": 800,
+      "forks": 40,
+      "pushed_days": 15,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 1,
+     "note": "easy, still useful"
+    },
+    {
+     "id": 6,
+     "title": "Port Linux driver probe path to new GPIO API",
+     "body": "",
+     "labels": [
+      "help wanted"
+     ],
+     "required_skills": {
+      "skills": [
+       "kernel",
+       "c",
+       "linux"
+      ],
+      "complexity": 0.8
+     },
+     "repo": {
+      "primary_language": "C",
+      "stars": 2000,
+      "forks": 40,
+      "pushed_days": 20,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 2,
+     "note": ""
+    },
+    {
+     "id": 7,
+     "title": "Add dark mode toggle to settings page",
+     "body": "",
+     "labels": [
+      "good first issue"
+     ],
+     "required_skills": {
+      "skills": [
+       "react",
+       "css"
+      ],
+      "complexity": 0.3
+     },
+     "repo": {
+      "primary_language": "TypeScript",
+      "stars": 5000,
+      "forks": 40,
+      "pushed_days": 5,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 0,
+     "note": ""
+    },
+    {
+     "id": 8,
+     "title": "Implement Django REST pagination",
+     "body": "",
+     "labels": [
+      "good first issue"
+     ],
+     "required_skills": {
+      "skills": [
+       "django",
+       "api"
+      ],
+      "complexity": 0.35
+     },
+     "repo": {
+      "primary_language": "Python",
+      "stars": 3000,
+      "forks": 40,
+      "pushed_days": 5,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 0,
+     "note": ""
+    },
+    {
+     "id": 9,
+     "title": "Memory leak in FFI bindings under ASan",
+     "body": "",
+     "labels": [
+      "bug",
+      "help wanted"
+     ],
+     "required_skills": {
+      "skills": [
+       "rust",
+       "c"
+      ],
+      "complexity": 0.8
+     },
+     "repo": {
+      "primary_language": "Rust",
+      "stars": 7000,
+      "forks": 40,
+      "pushed_days": 4,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 3,
+     "note": ""
+    },
+    {
+     "id": 10,
+     "title": "Embedded HAL: add STM32H7 DMA support",
+     "body": "",
+     "labels": [
+      "help wanted"
+     ],
+     "required_skills": {
+      "skills": [
+       "embedded",
+       "rust"
+      ],
+      "complexity": 0.75
+     },
+     "repo": {
+      "primary_language": "Rust",
+      "stars": 600,
+      "forks": 40,
+      "pushed_days": 60,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 2,
+     "note": "great fit, slow repo"
+    },
+    {
+     "id": 11,
+     "title": "Rewrite scheduler in Rust",
+     "body": "",
+     "labels": [
+      "good first issue"
+     ],
+     "required_skills": {
+      "skills": [
+       "rust",
+       "systems"
+      ],
+      "complexity": 0.9
+     },
+     "repo": {
+      "primary_language": "Rust",
+      "stars": 500,
+      "forks": 40,
+      "pushed_days": 800,
+      "archived": true
+     },
+     "updated_days": 500,
+     "grade": 1,
+     "note": ""
+    }
+   ]
+  },
+  {
+   "id": "data-science-beginner",
+   "description": "Python data/ML student, 3 repos (notebooks)",
+   "profile": {
+    "languages": {
+     "jupyter notebook": 0.6,
+     "python": 0.4
+    },
+    "topics": [
+     "machine-learning",
+     "pandas",
+     "data-science"
+    ],
+    "top_skills": [
+     "python",
+     "pandas",
+     "scikit-learn",
+     "jupyter",
+     "machine-learning"
+    ],
+    "experience_level": "beginner",
+    "total_repos": 3
+   },
+   "issues": [
+    {
+     "id": 1,
+     "title": "Add example notebook for pandas groupby",
+     "body": "",
+     "labels": [
+      "good first issue",
+      "docs"
+     ],
+     "required_skills": {
+      "skills": [
+       "pandas",
+       "jupyter"
+      ],
+      "complexity": 0.2
+     },
+     "repo": {
+      "primary_language": "Python",
+      "stars": 42000,
+      "forks": 40,
+      "pushed_days": 1,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 3,
+     "note": ""
+    },
+    {
+     "id": 2,
+     "title": "Docstring for scikit-learn LogisticRegression is outdated",
+     "body": "",
+     "labels": [
+      "good first issue",
+      "documentation"
+     ],
+     "required_skills": {
+      "skills": [
+       "scikit-learn",
+       "python"
+      ],
+      "complexity": 0.2
+     },
+     "repo": {
+      "primary_language": "Python",
+      "stars": 60000,
+      "forks": 40,
+      "pushed_days": 1,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 3,
+     "note": ""
+    },
+    {
+     "id": 3,
+     "title": "Add dtype check to read_csv for empty files",
+     "body": "",
+     "labels": [
+      "good first issue"
+     ],
+     "required_skills": {
+      "skills": [
+       "pandas",
+       "python"
+      ],
+      "complexity": 0.35
+     },
+     "repo": {
+      "primary_language": "Python",
+      "stars": 42000,
+      "forks": 40,
+      "pushed_days": 1,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 2,
+     "note": ""
+    },
+    {
+     "id": 4,
+     "title": "Implement distributed gradient checkpointing",
+     "body": "",
+     "labels": [
+      "help wanted"
+     ],
+     "required_skills": {
+      "skills": [
+       "pytorch",
+       "machine-learning"
+      ],
+      "complexity": 0.95
+     },
+     "repo": {
+      "primary_language": "Python",
+      "stars": 80000,
+      "forks": 40,
+      "pushed_days": 1,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 0,
+     "note": "ML but far too hard"
+    },
+    {
+     "id": 5,
+     "title": "Plot legend overlaps title in matplotlib theme",
+     "body": "",
+     "labels": [
+      "good first issue"
+     ],
+     "required_skills": {
+      "skills": [
+       "python",
+       "data-science"
+      ],
+      "complexity": 0.3
+     },
+     "repo": {
+      "primary_language": "Python",
+      "stars": 19000,
+      "forks": 40,
+      "pushed_days": 2,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 2,
+     "note": ""
+    },
+    {
+     "id": 6,
+     "title": "Translate tutorial to Portuguese",
+     "body": "",
+     "labels": [
+      "good first issue"
+     ],
+     "required_skills": {
+      "skills": [],
+      "complexity": 0.1
+     },
+     "repo": {
+      "primary_language": "Python",
+      "stars": 500,
+      "forks": 40,
+      "pushed_days": 20,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 1,
+     "note": ""
+    },
+    {
+     "id": 7,
+     "title": "Fix Kubernetes Helm chart values schema",
+     "body": "",
+     "labels": [
+      "good first issue"
+     ],
+     "required_skills": {
+      "skills": [
+       "kubernetes"
+      ],
+      "complexity": 0.4
+     },
+     "repo": {
+      "primary_language": "Go",
+      "stars": 6000,
+      "forks": 40,
+      "pushed_days": 5,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 0,
+     "note": ""
+    },
+    {
+     "id": 8,
+     "title": "Add type hints to dataset loader",
+     "body": "",
+     "labels": [
+      "good first issue"
+     ],
+     "required_skills": {
+      "skills": [
+       "python"
+      ],
+      "complexity": 0.3
+     },
+     "repo": {
+      "primary_language": "Python",
+      "stars": 2000,
+      "forks": 40,
+      "pushed_days": 7,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 2,
+     "note": ""
+    },
+    {
+     "id": 9,
+     "title": "React chart tooltip shows wrong units",
+     "body": "",
+     "labels": [
+      "good first issue"
+     ],
+     "required_skills": {
+      "skills": [
+       "react"
+      ],
+      "complexity": 0.35
+     },
+     "repo": {
+      "primary_language": "TypeScript",
+      "stars": 9000,
+      "forks": 40,
+      "pushed_days": 5,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 0,
+     "note": ""
+    },
+    {
+     "id": 10,
+     "title": "Add confusion matrix example to docs",
+     "body": "",
+     "labels": [
+      "good first issue"
+     ],
+     "required_skills": {
+      "skills": [
+       "scikit-learn",
+       "machine-learning"
+      ],
+      "complexity": 0.2
+     },
+     "repo": {
+      "primary_language": "Python",
+      "stars": 3000,
+      "forks": 40,
+      "pushed_days": 3,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 3,
+     "note": ""
+    }
+   ]
+  },
+  {
+   "id": "go-devops-intermediate",
+   "description": "Go/DevOps engineer, 15 repos",
+   "profile": {
+    "languages": {
+     "go": 0.65,
+     "shell": 0.2,
+     "hcl": 0.15
+    },
+    "topics": [
+     "kubernetes",
+     "docker",
+     "terraform"
+    ],
+    "top_skills": [
+     "go",
+     "kubernetes",
+     "docker",
+     "terraform",
+     "ci-cd"
+    ],
+    "experience_level": "intermediate",
+    "total_repos": 15
+   },
+   "issues": [
+    {
+     "id": 1,
+     "title": "kubectl plugin: add --output yaml",
+     "body": "",
+     "labels": [
+      "help wanted"
+     ],
+     "required_skills": {
+      "skills": [
+       "kubernetes",
+       "go"
+      ],
+      "complexity": 0.45
+     },
+     "repo": {
+      "primary_language": "Go",
+      "stars": 9000,
+      "forks": 40,
+      "pushed_days": 2,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 3,
+     "note": ""
+    },
+    {
+     "id": 2,
+     "title": "Helm chart: support extra pod annotations",
+     "body": "",
+     "labels": [
+      "good first issue"
+     ],
+     "required_skills": {
+      "skills": [
+       "kubernetes"
+      ],
+      "complexity": 0.4
+     },
+     "repo": {
+      "primary_language": "Go",
+      "stars": 5000,
+      "forks": 40,
+      "pushed_days": 3,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 3,
+     "note": ""
+    },
+    {
+     "id": 3,
+     "title": "Terraform provider: import support for DNS records",
+     "body": "",
+     "labels": [
+      "help wanted"
+     ],
+     "required_skills": {
+      "skills": [
+       "terraform",
+       "go"
+      ],
+      "complexity": 0.55
+     },
+     "repo": {
+      "primary_language": "Go",
+      "stars": 4000,
+      "forks": 40,
+      "pushed_days": 5,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 3,
+     "note": ""
+    },
+    {
+     "id": 4,
+     "title": "GitHub Actions workflow caches the wrong Go version",
+     "body": "",
+     "labels": [
+      "good first issue"
+     ],
+     "required_skills": {
+      "skills": [
+       "ci-cd",
+       "go"
+      ],
+      "complexity": 0.3
+     },
+     "repo": {
+      "primary_language": "Go",
+      "stars": 1200,
+      "forks": 40,
+      "pushed_days": 6,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 2,
+     "note": ""
+    },
+    {
+     "id": 5,
+     "title": "Dockerfile: switch to distroless base image",
+     "body": "",
+     "labels": [
+      "good first issue"
+     ],
+     "required_skills": {
+      "skills": [
+       "docker"
+      ],
+      "complexity": 0.3
+     },
+     "repo": {
+      "primary_language": "Dockerfile",
+      "stars": 700,
+      "forks": 40,
+      "pushed_days": 10,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 2,
+     "note": ""
+    },
+    {
+     "id": 6,
+     "title": "Fix CSS on docs site navbar",
+     "body": "",
+     "labels": [
+      "good first issue"
+     ],
+     "required_skills": {
+      "skills": [
+       "css"
+      ],
+      "complexity": 0.2
+     },
+     "repo": {
+      "primary_language": "TypeScript",
+      "stars": 9000,
+      "forks": 40,
+      "pushed_days": 5,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 0,
+     "note": ""
+    },
+    {
+     "id": 7,
+     "title": "Rewrite garbage collector pacing",
+     "body": "",
+     "labels": [
+      "help wanted"
+     ],
+     "required_skills": {
+      "skills": [
+       "go",
+       "systems"
+      ],
+      "complexity": 0.95
+     },
+     "repo": {
+      "primary_language": "Go",
+      "stars": 120000,
+      "forks": 40,
+      "pushed_days": 1,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 1,
+     "note": "go, far too hard"
+    },
+    {
+     "id": 8,
+     "title": "Add pandas example for time series",
+     "body": "",
+     "labels": [
+      "good first issue"
+     ],
+     "required_skills": {
+      "skills": [
+       "pandas"
+      ],
+      "complexity": 0.2
+     },
+     "repo": {
+      "primary_language": "Python",
+      "stars": 42000,
+      "forks": 40,
+      "pushed_days": 5,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 0,
+     "note": ""
+    },
+    {
+     "id": 9,
+     "title": "Controller-runtime: log reconcile duration",
+     "body": "",
+     "labels": [
+      "good first issue"
+     ],
+     "required_skills": {
+      "skills": [
+       "kubernetes",
+       "go"
+      ],
+      "complexity": 0.4
+     },
+     "repo": {
+      "primary_language": "Go",
+      "stars": 2500,
+      "forks": 40,
+      "pushed_days": 40,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 2,
+     "note": ""
+    },
+    {
+     "id": 10,
+     "title": "Typo in operator README",
+     "body": "",
+     "labels": [
+      "good first issue",
+      "docs"
+     ],
+     "required_skills": {
+      "skills": [],
+      "complexity": 0.05
+     },
+     "repo": {
+      "primary_language": "Go",
+      "stars": 300,
+      "forks": 40,
+      "pushed_days": 60,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 1,
+     "note": ""
+    },
+    {
+     "id": 11,
+     "title": "Ansible role for nginx TLS config",
+     "body": "",
+     "labels": [
+      "good first issue"
+     ],
+     "required_skills": {
+      "skills": [
+       "ansible",
+       "nginx"
+      ],
+      "complexity": 0.4
+     },
+     "repo": {
+      "primary_language": "Jinja",
+      "stars": 800,
+      "forks": 40,
+      "pushed_days": 90,
+      "archived": false
+     },
+     "updated_days": 3,
+     "grade": 1,
+     "note": ""
+    }
+   ]
+  }
+ ]
+}

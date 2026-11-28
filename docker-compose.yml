@@ -74,7 +74,7 @@ services:
       DB_POOL_TIMEOUT: ${DB_POOL_TIMEOUT:-30}
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:3000}
       METRICS_API_KEY: ${METRICS_API_KEY:-}
-      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      ADMIN_GITHUB_USERNAMES: ${ADMIN_GITHUB_USERNAMES:-}
     ports:
       - "8000:8000"
     networks:
@@ -144,6 +144,9 @@ services:
       OAUTH_GITHUB_CLIENT_ID: ${OAUTH_GITHUB_CLIENT_ID}
       OAUTH_GITHUB_CLIENT_SECRET: ${OAUTH_GITHUB_CLIENT_SECRET}
       NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+      # The NextAuth server exchanges the GitHub sign-in with the backend over
+      # the compose network; localhost would point at this container itself.
+      API_INTERNAL_URL: http://backend:8000
     ports:
       - "3000:8080"
     networks:

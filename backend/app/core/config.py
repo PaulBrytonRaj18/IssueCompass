@@ -30,8 +30,13 @@ class Settings(BaseSettings):
     # Metrics
     METRICS_API_KEY: str = ""
 
-    # Cookie
-    COOKIE_SECURE: bool = False
+    # Proxies whose X-Forwarded-For is trusted for the client IP (comma
+    # separated, or "*" when only the platform's proxy can reach the app,
+    # as on Render).
+    TRUSTED_PROXY_IPS: str = "127.0.0.1"
+
+    # Admins: comma-separated GitHub usernames allowed to trigger indexing
+    ADMIN_GITHUB_USERNAMES: str = ""
 
     # Database
     DATABASE_URL: str = "postgresql://issuecompass:issuecompass@localhost:5432/issuecompass"
@@ -65,7 +70,8 @@ class Settings(BaseSettings):
     # JWT
     SECRET_KEY: str = "change_this_in_production_use_random_string"
     ALGORITHM: str = "HS256"
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24 * 7  # 7 days
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 15
+    REFRESH_TOKEN_EXPIRE_DAYS: int = 30
 
     # Groq AI
     GROQ_API_KEY: str = ""
@@ -86,9 +92,20 @@ class Settings(BaseSettings):
     WORKER_CRON_INDEX_INTERVAL: int = 3600
     WORKER_CRON_SEARCH_CHECK_INTERVAL: int = 1800
 
-    # Matching
-    MATCH_SCORE_THRESHOLD: float = 0.3
-    MAX_MATCHES_PER_USER: int = 50
+    # Ranking weights (see app/services/scoring_service.py). Relative values
+    # matter; they don't need to sum to 1.
+    SCORE_WEIGHT_SEMANTIC: float = 0.30
+    SCORE_WEIGHT_SKILL_OVERLAP: float = 0.25
+    SCORE_WEIGHT_DIFFICULTY_FIT: float = 0.15
+    SCORE_WEIGHT_REPO_ACTIVITY: float = 0.10
+    SCORE_WEIGHT_POPULARITY: float = 0.10
+    SCORE_WEIGHT_FRESHNESS: float = 0.10
+    # Live GitHub results scoring at least this are stored by the worker.
+    PERSIST_LIVE_SCORE_THRESHOLD: float = 0.5
+
+    @property
+    def admin_usernames(self) -> set[str]:
+        return {u.strip().lower() for u in self.ADMIN_GITHUB_USERNAMES.split(",") if u.strip()}
 
     model_config = SettingsConfigDict(env_file=_find_env_file(), extra="ignore")
 

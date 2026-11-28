@@ -14,7 +14,7 @@ const SkillFingerprintPanel = dynamic(
 );
 import { PageLoader } from "@/components/Spinner";
 import { SkeletonCard, SkeletonSidebar } from "@/components/SkeletonCard";
-import { useMatches, useTriggerIndex, useSmartSearch } from "@/lib/hooks/use-issues";
+import { useMatches, useSmartSearch } from "@/lib/hooks/use-issues";
 import { useSyncUserToBackend } from "@/lib/hooks/use-auth";
 import { getAuthToken } from "@/lib/api";
 import { useAnalyzeProfile } from "@/lib/hooks/use-github";
@@ -71,9 +71,11 @@ export default function DashboardPage() {
     setSearchActive(false);
   }, []);
 
+  // Undefined until the NextAuth server has a backend session; when it
+  // arrives later (after a retry) the sync effect below runs again.
+  const backendToken = (session as { backendToken?: string } | null)?.backendToken;
   const syncMutation = useSyncUserToBackend();
   const analyzeMutation = useAnalyzeProfile();
-  const indexMutation = useTriggerIndex();
 
   const matchesParams = {
     ...(langFilter !== "All" && { language: langFilter }),
@@ -97,20 +99,13 @@ export default function DashboardPage() {
       router.push("/");
       return;
     }
-    if (status !== "authenticated") return;
+    if (status !== "authenticated" || !backendToken || syncMutation.isSuccess) return;
 
     const boot = async () => {
-      if (user?.username && user?.githubId) {
-        await syncMutation.mutateAsync({
-          github_id: user.githubId,
-          github_username: user.username,
-          github_avatar_url: user.avatarUrl,
-          github_name: user.name ?? undefined,
-          github_bio: (user as { bio?: string }).bio,
-          email: user.email ?? undefined,
-          public_repos: (user as { publicRepos?: number }).publicRepos ?? 0,
-          followers: (user as { followers?: number }).followers ?? 0,
-        });
+      try {
+        await syncMutation.mutateAsync(backendToken);
+      } catch {
+        return; // surfaced via syncMutation.error / matches error state
       }
       if (user?.username && !analyzeMutation.isSuccess) {
         setAnalyzing(true);
@@ -126,7 +121,7 @@ export default function DashboardPage() {
 
     boot();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [status]);
+  }, [status, backendToken]);
 
   const handleReanalyze = useCallback(async () => {
     if (!user?.username) return;
@@ -324,7 +319,7 @@ export default function DashboardPage() {
                 {!isLoadingSearch && searchMatches.length > 0 && (
                   <div className="space-y-3">
                     {searchMatches.map((match: MatchedIssue, i: number) => (
-                      <IssueCard key={`${match.issue.id}-${i}`} match={match} index={i} />
+                      <IssueCard key={`${match.issue.github_id}-${i}`} match={match} index={i} />
                     ))}
                   </div>
                 )}
@@ -356,18 +351,14 @@ export default function DashboardPage() {
                     description={
                       noSkills
                         ? "We're analyzing your GitHub repos. This takes a few seconds."
-                        : "No indexed issues match your skills yet. Try triggering an index or adjusting filters."
+                        : "No issues match your skills with these filters yet. New issues are indexed every few hours; try other filters or check again later."
                     }
                     action={
                       <button
-                        onClick={async () => {
-                          await indexMutation.mutateAsync(undefined);
-                          setTimeout(() => refetchMatches(), 3000);
-                        }}
-                        disabled={indexMutation.isPending}
+                        onClick={() => refetchMatches()}
                         className="px-5 py-2 rounded-md bg-[var(--accent)] text-black text-sm font-semibold disabled:opacity-60"
                       >
-                        {indexMutation.isPending ? "Indexing..." : "Index Issues Now"}
+                        Check again
                       </button>
                     }
                   />
@@ -375,7 +366,7 @@ export default function DashboardPage() {
                 {!noMatches && (
                   <div className="space-y-3">
                     {matches.map((match: MatchedIssue, i: number) => (
-                      <IssueCard key={match.issue.id} match={match} index={i} />
+                      <IssueCard key={match.issue.github_id} match={match} index={i} />
                     ))}
                   </div>
                 )}

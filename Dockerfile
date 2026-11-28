@@ -44,7 +44,7 @@ RUN addgroup --system app && adduser --system --ingroup app app \
     && chown -R app:app /app /var/lib/nginx /var/cache/nginx /tmp /var/log/nginx
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=15s --retries=3 \
-    CMD wget --no-verbose --tries=1 --spider http://localhost:8080/health || exit 1
+    CMD wget --no-verbose --tries=1 --spider http://localhost:8080/health/live || exit 1
 
 USER app
 

@@ -1,27 +1,52 @@
-"""ARQ background worker — handles async tasks outside the request cycle.
+"""ARQ background worker — every database write that talks to GitHub runs here.
 
 Run with:  arq app.worker.WorkerSettings
 Or via:    python -m app.worker
+
+Jobs
+  index_issues_task        cron, every 6h: search GitHub for good-first-issue /
+                           help-wanted issues in the languages users know
+  sync_open_issues_task    cron, every 2h: refresh state, comments, labels of
+                           stored open issues (closed issues are marked closed)
+  reembed_task             cron, hourly: (re)compute vectors that are missing
+                           or were made with another embedding model
+  cleanup_stale_issues_task cron, daily: delete closed or long-inactive issues
+                           that nobody has saved
+  full_index / index_language_issues   on demand (admin /issues/index)
+  store_issue_items        on demand: store live results that scored well
 """
 
 import asyncio
 import logging
-from typing import Optional
-from urllib.parse import urlparse
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional
 
 from arq import cron
-from sqlalchemy import text
+from arq.connections import RedisSettings
+from sqlalchemy import and_, delete, exists, or_, select, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.core.cache import close_redis, init_redis
 from app.core.config import get_settings
 from app.core.database import AsyncSessionLocal
 from app.core.database import engine as db_engine
 from app.core.utils import parse_dt
+from app.models.models import Issue, Repository, SavedIssue, User
 from app.services import github_service, skill_service
 
 logger = logging.getLogger("issuecompass.worker")
 
 settings = get_settings()
+
+DEFAULT_LANGUAGES = ["python", "javascript", "typescript", "go", "rust"]
+BASE_LANGUAGES = DEFAULT_LANGUAGES + ["java", "cpp", "ruby", "php", "swift"]
+INDEX_LABELS = ["good first issue", "help wanted"]
+
+REPO_METADATA_MAX_AGE = timedelta(days=1)
+ANALYSIS_CONCURRENCY = 5
+SYNC_BATCH = 200
+REEMBED_BATCH = 100
+STALE_AFTER_DAYS = 30
 
 
 async def startup(ctx):
@@ -38,192 +63,214 @@ async def shutdown(ctx):
     await db_engine.dispose()
 
 
-async def index_language_issues(ctx, language: str, label: str = "good first issue"):
-    """Index issues for a single language+label combination."""
-    from sqlalchemy import select
-    from sqlalchemy.dialects.postgresql import insert as pg_insert
+# ── Storing issues ────────────────────────────────────────────────────────
 
-    from app.models.models import Issue, Repository
 
-    logger.info("Indexing %s / %s", language, label)
+def _labels(item: Dict[str, Any]) -> List[str]:
+    return [lb["name"] for lb in item.get("labels", []) if isinstance(lb, dict) and lb.get("name")]
+
+
+async def _upsert_repositories(db, full_names: List[str]) -> Dict[str, Repository]:
+    """Repositories for ``full_names`` with fresh GitHub metadata.
+
+    Repositories already stored and refreshed within REPO_METADATA_MAX_AGE
+    are reused; the rest are fetched in one batch. Repositories GitHub
+    can't return are left out, and so are their issues.
+    """
+    existing = {
+        r.full_name: r
+        for r in (
+            await db.execute(select(Repository).where(Repository.full_name.in_(full_names)))
+        ).scalars()
+    }
+    now = datetime.now(timezone.utc)
+    stale = [
+        n
+        for n in full_names
+        if n not in existing
+        or existing[n].last_indexed is None
+        or existing[n].pushed_at is None
+        or now - existing[n].last_indexed > REPO_METADATA_MAX_AGE
+    ]
+    metadata = await github_service.fetch_repositories(stale) if stale else {}
+
+    for full_name, meta in metadata.items():
+        values = {
+            "github_id": meta["github_id"],
+            "full_name": meta["full_name"],
+            "name": meta["name"],
+            "owner_login": meta["owner_login"],
+            "description": meta["description"],
+            "html_url": meta["html_url"],
+            "stars": meta["stars"],
+            "forks": meta["forks"],
+            "is_archived": meta["is_archived"],
+            "pushed_at": parse_dt(meta["pushed_at"]),
+            "primary_language": meta["primary_language"],
+            "topics": meta["topics"],
+            "last_indexed": now,
+        }
+        repo = existing.get(full_name)
+        if repo is not None:
+            for key, value in values.items():
+                setattr(repo, key, value)
+        else:
+            stmt = pg_insert(Repository).values(**values)
+            stmt = stmt.on_conflict_do_update(
+                index_elements=["github_id"],
+                set_={k: stmt.excluded[k] for k in values if k != "github_id"},
+            )
+            await db.execute(stmt)
+    await db.flush()
+
+    rows = (
+        await db.execute(select(Repository).where(Repository.full_name.in_(full_names)))
+    ).scalars()
+    return {r.full_name: r for r in rows}
+
+
+async def store_issue_items(ctx, items: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Store GitHub search-API issue items (new) or refresh them (existing).
+
+    Shared by the indexer and by live results queued from /issues/matches.
+    """
+    parsed = []
+    for item in items:
+        if item.get("pull_request") or not item.get("id"):
+            continue
+        full_name = github_service.repo_full_name_from_url(item.get("repository_url", ""))
+        if full_name:
+            parsed.append((item, full_name))
+    if not parsed:
+        return {"stored": 0, "refreshed": 0, "skipped": 0}
 
     async with AsyncSessionLocal() as db:
         try:
-            result = await github_service.search_issues_global(
-                language=language, label=label, per_page=50
-            )
-            items = result.get("items", [])
-            if not items:
-                return {"language": language, "label": label, "indexed": 0}
+            repo_map = await _upsert_repositories(db, sorted({fn for _, fn in parsed}))
 
-            parsed = []
-            for item in items:
-                repo_url = item.get("repository_url", "")
-                repo_full_name = repo_url.replace("https://api.github.com/repos/", "")
-                if not repo_full_name or "/" not in repo_full_name:
-                    continue
-                repo_data = item.get("repository") or {}
-                parsed.append(
-                    {
-                        "item": item,
-                        "repo_full_name": repo_full_name,
-                        "repo_data": repo_data,
-                    }
-                )
+            ids = [item["id"] for item, _ in parsed]
+            existing = {
+                i.github_id: i
+                for i in (await db.execute(select(Issue).where(Issue.github_id.in_(ids)))).scalars()
+            }
 
-            if not parsed:
-                return {"language": language, "label": label, "indexed": 0}
+            refreshed = 0
+            to_create = []
+            skipped = 0
+            for item, full_name in parsed:
+                issue = existing.get(item["id"])
+                if issue is not None:
+                    issue.state = item.get("state", issue.state)
+                    issue.comments = item.get("comments", issue.comments)
+                    issue.labels = _labels(item)
+                    issue.updated_at = parse_dt(item.get("updated_at")) or issue.updated_at
+                    issue.last_synced_at = datetime.now(timezone.utc)
+                    refreshed += 1
+                elif full_name in repo_map:
+                    to_create.append((item, repo_map[full_name]))
+                else:
+                    skipped += 1
 
-            all_full_names = list({p["repo_full_name"] for p in parsed})
+            sem = asyncio.Semaphore(ANALYSIS_CONCURRENCY)
 
-            existing_repos = await db.execute(
-                select(Repository).where(Repository.full_name.in_(all_full_names))
-            )
-            repo_map = {r.full_name: r for r in existing_repos.scalars().all()}
+            async def analyse(item):
+                async with sem:
+                    title, body, labels = (
+                        item.get("title", ""),
+                        item.get("body") or "",
+                        _labels(item),
+                    )
+                    required = await skill_service.extract_required_skills(title, body, labels)
+                    vector, model = await skill_service.issue_text_to_vector(
+                        title, body, labels, required.get("skills")
+                    )
+                    return required, vector, model
 
-            new_repos = []
-            for full_name in all_full_names:
-                if full_name in repo_map:
-                    continue
-                p = next(p2 for p2 in parsed if p2["repo_full_name"] == full_name)
-                rd = p["repo_data"]
-                import hashlib
+            analyses = await asyncio.gather(*[analyse(item) for item, _ in to_create])
 
-                stable_id = int(hashlib.md5(full_name.encode()).hexdigest()[:8], 16)
-                new_repos.append(
-                    {
-                        "github_id": rd.get("id", stable_id),
-                        "full_name": full_name,
-                        "name": full_name.split("/")[-1],
-                        "owner_login": full_name.split("/")[0],
-                        "html_url": f"https://github.com/{full_name}",
-                        "stars": rd.get("stargazers_count", 0),
-                        "primary_language": rd.get("language"),
-                        "topics": rd.get("topics", []),
-                        "description": rd.get("description"),
-                    }
-                )
-
-            if new_repos:
-                stmt = pg_insert(Repository).values(new_repos)
-                stmt = stmt.on_conflict_do_nothing(index_elements=["full_name"])
-                await db.execute(stmt)
-                await db.flush()
-                repo_result = await db.execute(
-                    select(Repository).where(Repository.full_name.in_(all_full_names))
-                )
-                repo_map = {r.full_name: r for r in repo_result.scalars().all()}
-
-            all_github_ids = list({p["item"]["id"] for p in parsed})
-            existing_issues = await db.execute(
-                select(Issue).where(Issue.github_id.in_(all_github_ids))
-            )
-            existing_ids = {r.github_id for r in existing_issues.scalars().all()}
-
-            new_issues = []
-            for p in parsed:
-                item = p["item"]
-                if item["id"] in existing_ids:
-                    continue
-                repo = repo_map.get(p["repo_full_name"])
-                if not repo:
-                    continue
-
-                labels = [lb["name"] for lb in item.get("labels", [])]
-                title = item.get("title", "")
-                body = item.get("body") or ""
-                skills_task = skill_service.extract_required_skills(title, body, labels)
-                vector_task = skill_service.issue_text_to_vector(title, body, labels)
-                required_skills, skill_vector = await asyncio.gather(skills_task, vector_task)
-                complexity = required_skills.get("complexity", 0.5)
-
-                new_issues.append(
+            rows = []
+            now = datetime.now(timezone.utc)
+            for (item, repo), (required, vector, model) in zip(to_create, analyses):
+                labels = _labels(item)
+                lowered = [lb.lower() for lb in labels]
+                rows.append(
                     {
                         "github_id": item["id"],
                         "number": item["number"],
-                        "title": title,
-                        "body": body[:2000] if body else None,
+                        "title": (item.get("title") or "")[:500],
+                        "body": (item.get("body") or "")[:2000] or None,
                         "html_url": item["html_url"],
                         "state": item.get("state", "open"),
                         "labels": labels,
-                        "is_good_first_issue": any("good first" in lb.lower() for lb in labels),
-                        "is_help_wanted": any("help wanted" in lb.lower() for lb in labels),
-                        "required_skills": required_skills,
-                        "skill_vector": skill_vector,
-                        "complexity_score": complexity,
+                        "is_good_first_issue": any("good first" in lb for lb in lowered),
+                        "is_help_wanted": any("help wanted" in lb for lb in lowered),
+                        "required_skills": required,
+                        "skill_vector": vector,
+                        "embedding_model": model,
+                        "complexity_score": required.get("complexity", 0.5),
                         "comments": item.get("comments", 0),
-                        "author_login": item.get("user", {}).get("login"),
+                        "author_login": (item.get("user") or {}).get("login"),
                         "created_at": parse_dt(item.get("created_at")),
                         "updated_at": parse_dt(item.get("updated_at")),
+                        "last_synced_at": now,
                         "repository_id": repo.id,
                     }
                 )
-
-            if new_issues:
-                stmt = pg_insert(Issue).values(new_issues)
-                stmt = stmt.on_conflict_do_nothing(index_elements=["github_id"])
+            if rows:
+                stmt = (
+                    pg_insert(Issue)
+                    .values(rows)
+                    .on_conflict_do_nothing(index_elements=["github_id"])
+                )
                 await db.execute(stmt)
-
             await db.commit()
-
-            logger.info("Indexed %d items for %s / %s", len(new_issues), language, label)
-            return {"language": language, "label": label, "indexed": len(new_issues)}
-
-        except Exception as e:
+        except Exception:
             await db.rollback()
-            logger.error("Indexing error %s/%s: %s", language, label, e)
-            return {"language": language, "label": label, "indexed": 0, "error": str(e)}
+            raise
+
+    logger.info("Stored %d new issues, refreshed %d, skipped %d", len(rows), refreshed, skipped)
+    return {"stored": len(rows), "refreshed": refreshed, "skipped": skipped}
+
+
+async def index_language_issues(ctx, language: str, label: str = "good first issue"):
+    """Index issues for one language + label."""
+    logger.info("Indexing %s / %s", language, label)
+    try:
+        result = await github_service.search_issues_global(
+            language=language, label=label, per_page=50
+        )
+        summary = await store_issue_items(ctx, result.get("items", []))
+    except Exception as exc:
+        logger.error("Indexing error %s/%s: %s", language, label, exc)
+        return {"language": language, "label": label, "indexed": 0, "error": str(exc)}
+    return {"language": language, "label": label, "indexed": summary["stored"], **summary}
 
 
 async def full_index(ctx, languages: Optional[list] = None):
-    """Index all configured languages with both GFI and HW labels."""
+    """Index the given languages with both labels."""
     if languages is None:
-        languages = ["python", "javascript", "typescript", "go", "rust"]
-
-    labels = ["good first issue", "help wanted"]
+        languages = DEFAULT_LANGUAGES
     sem = asyncio.Semaphore(3)
 
     async def run_with_limit(lang, label):
         async with sem:
             return await index_language_issues(ctx, lang, label)
 
-    tasks = [run_with_limit(lang, label) for lang in languages for label in labels]
-    results = await asyncio.gather(*tasks)
-
+    results = await asyncio.gather(
+        *[run_with_limit(lang, label) for lang in languages for label in INDEX_LABELS]
+    )
     total = sum(r.get("indexed", 0) for r in results)
     logger.info("Full index complete: %d items indexed", total)
 
     from app.core.cache import cache_delete_pattern
 
     await cache_delete_pattern("trending:*")
-
     return {"total_indexed": total, "languages": languages}
 
 
 async def index_issues_task(ctx: dict) -> None:
-    """
-    Background task: index open GitHub issues into the local DB.
-
-    Prioritises languages based on actual user skill_json data so we index
-    what our users actually care about. Falls back to a hardcoded base list
-    if the DB query returns nothing (cold start).
-    """
-    base_languages = [
-        "python",
-        "javascript",
-        "typescript",
-        "go",
-        "rust",
-        "java",
-        "c++",
-        "ruby",
-        "php",
-        "swift",
-    ]
-    labels = ["good first issue", "help wanted"]
-
+    """Cron: index the languages users know first, then a base list."""
     async with AsyncSessionLocal() as db:
-        # ── Determine languages to crawl ─────────────────────────────────────────
         try:
             result = await db.execute(
                 text(
@@ -233,7 +280,7 @@ async def index_issues_task(ctx: dict) -> None:
                         SELECT jsonb_object_keys(skill_json->'languages') AS lang
                         FROM users
                         WHERE skill_json IS NOT NULL
-                          AND skill_json != 'null'::jsonb
+                          AND jsonb_typeof(skill_json->'languages') = 'object'
                     ) sub
                     GROUP BY lang
                     ORDER BY user_count DESC
@@ -246,46 +293,134 @@ async def index_issues_task(ctx: dict) -> None:
             logger.warning("Could not query user languages, using base list: %s", exc)
             user_languages = []
 
-        # Merge user languages with base list, user languages take priority
-        combined = list(dict.fromkeys(user_languages + base_languages))
-        languages_to_index = combined[:12]
+    languages = list(dict.fromkeys(user_languages + BASE_LANGUAGES))[:12]
+    logger.info("Indexing %d languages: %s", len(languages), languages)
+    await full_index(ctx, languages)
 
-        logger.info("Indexing %d languages: %s", len(languages_to_index), languages_to_index)
 
-        # ── Index each (language, label) pair in parallel (max 3 concurrent) ────
-        sem = asyncio.Semaphore(3)
+# ── Keeping stored issues current ─────────────────────────────────────────
 
-        async def run_with_limit(lang, label):
-            async with sem:
-                try:
-                    return await index_language_issues(ctx, lang, label)
-                except Exception as exc:
-                    logger.error("Failed to index lang=%s label=%s: %s", lang, label, exc)
-                    return None
 
-        tasks = [run_with_limit(lang, label) for lang in languages_to_index for label in labels]
-        await asyncio.gather(*tasks)
+async def sync_open_issues_task(ctx: dict, batch: int = SYNC_BATCH) -> Dict[str, int]:
+    """Cron: refresh the least recently synced open issues from GitHub."""
+    async with AsyncSessionLocal() as db:
+        rows = (
+            await db.execute(
+                select(Issue, Repository.full_name)
+                .join(Repository, Issue.repository_id == Repository.id)
+                .where(Issue.state == "open")
+                .order_by(Issue.last_synced_at.asc().nullsfirst())
+                .limit(batch)
+            )
+        ).all()
+        if not rows:
+            return {"checked": 0, "closed": 0, "updated": 0}
+
+        states = await github_service.fetch_issue_states([(fn, issue.number) for issue, fn in rows])
+        now = datetime.now(timezone.utc)
+        closed = updated = 0
+        for issue, full_name in rows:
+            key = (full_name, issue.number)
+            if key not in states:
+                continue  # lookup failed; retried next run
+            state = states[key]
+            issue.last_synced_at = now
+            if state is None or state["state"] != "open":
+                issue.state = "closed"
+                closed += 1
+                continue
+            issue.comments = state["comments"]
+            issue.labels = state["labels"]
+            lowered = [lb.lower() for lb in state["labels"]]
+            issue.is_good_first_issue = any("good first" in lb for lb in lowered)
+            issue.is_help_wanted = any("help wanted" in lb for lb in lowered)
+            issue.updated_at = parse_dt(state["updated_at"]) or issue.updated_at
+            updated += 1
+        await db.commit()
+    logger.info("Issue sync: %d checked, %d updated, %d closed", len(rows), updated, closed)
+    return {"checked": len(rows), "closed": closed, "updated": updated}
+
+
+async def reembed_task(ctx: dict, batch: int = REEMBED_BATCH) -> Dict[str, int]:
+    """Cron: fill in vectors that are missing or from another embedding model.
+
+    Vectors from different models can't be compared, so after a model change
+    (or a period when the embedding service failed) rows are re-embedded here
+    rather than given a fallback vector from another space.
+    """
+    model = skill_service.current_embedding_model()
+    issues_done = users_done = 0
+    async with AsyncSessionLocal() as db:
+        issues = (
+            (
+                await db.execute(
+                    select(Issue)
+                    .where(
+                        Issue.state == "open",
+                        or_(Issue.embedding_model.is_(None), Issue.embedding_model != model),
+                    )
+                    .limit(batch)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for issue in issues:
+            vector, used = await skill_service.issue_text_to_vector(
+                issue.title,
+                issue.body,
+                issue.labels,
+                (issue.required_skills or {}).get("skills"),
+            )
+            if vector is not None:
+                issue.skill_vector, issue.embedding_model = vector, used
+                issues_done += 1
+
+        users = (
+            (
+                await db.execute(
+                    select(User)
+                    .where(
+                        User.skill_json.isnot(None),
+                        or_(User.embedding_model.is_(None), User.embedding_model != model),
+                    )
+                    .limit(batch)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for user in users:
+            vector, used = await skill_service.skill_fingerprint_to_vector(user.skill_json or {})
+            if vector is not None:
+                user.skill_vector, user.embedding_model = vector, used
+                users_done += 1
+        await db.commit()
+    if issues_done or users_done:
+        logger.info("Re-embedded %d issues and %d users with %s", issues_done, users_done, model)
+    return {"issues": issues_done, "users": users_done}
 
 
 async def cleanup_stale_issues_task(ctx: dict) -> None:
+    """Cron: delete closed or long-inactive issues that nobody has saved.
+
+    Saved issues are kept (and shown as closed) so users never lose them.
     """
-    Daily maintenance task.
-    Removes issues from the local DB that are either:
-      - closed (state != 'open'), or
-      - not updated in the last 30 days.
-    """
+    cutoff = datetime.now(timezone.utc) - timedelta(days=STALE_AFTER_DAYS)
     async with AsyncSessionLocal() as db:
         try:
-            result = await db.execute(
-                text(
-                    """
-                    DELETE FROM issues
-                    WHERE state != 'open'
-                       OR updated_at < NOW() - INTERVAL '30 days'
-                    RETURNING id
-                    """
+            saved = exists().where(SavedIssue.issue_id == Issue.id)
+            stmt = (
+                delete(Issue)
+                .where(
+                    and_(
+                        or_(Issue.state != "open", Issue.updated_at < cutoff),
+                        ~saved,
+                    )
                 )
+                .returning(Issue.id)
             )
+            result = await db.execute(stmt)
             deleted_count = len(result.fetchall())
             await db.commit()
             logger.info("Stale issue cleanup: removed %d issues", deleted_count)
@@ -294,42 +429,39 @@ async def cleanup_stale_issues_task(ctx: dict) -> None:
             logger.error("Stale issue cleanup failed: %s", exc)
 
 
-def _parse_redis_url(url: str) -> dict:
-    """Parse a Redis URL into ARQ-compatible redis_settings dict.
+def redis_settings_from_url(url: str) -> RedisSettings:
+    """ARQ connection settings from REDIS_URL (redis://, rediss://, auth and db index).
 
-    Handles: redis://localhost:6379, redis://:pass@host:port, rediss://...
-    Falls back to sensible defaults on parse failure.
+    ARQ needs a RedisSettings instance; passing a dict crashes the worker at
+    startup.
     """
-    try:
-        parsed = urlparse(url)
-        result = {
-            "host": parsed.hostname or "localhost",
-            "port": parsed.port or 6379,
-        }
-        if parsed.password:
-            result["password"] = parsed.password
-        if parsed.username:
-            result["username"] = parsed.username
-        # Support Redis SSL
-        if parsed.scheme == "rediss":
-            result["ssl"] = True
-        return result
-    except Exception as e:
-        logger.warning("Failed to parse REDIS_URL '%s', using defaults: %s", url, e)
-        return {"host": "localhost", "port": 6379}
+    if not url or not url.startswith(("redis://", "rediss://", "unix://")):
+        logger.warning("REDIS_URL is not a redis URL; ARQ will use localhost:6379")
+        return RedisSettings()
+    return RedisSettings.from_dsn(url)
 
 
 class WorkerSettings:
-    redis_settings = _parse_redis_url(settings.REDIS_URL)
-    functions = [full_index, index_language_issues, index_issues_task, cleanup_stale_issues_task]
+    redis_settings = redis_settings_from_url(settings.REDIS_URL)
+    functions = [
+        full_index,
+        index_language_issues,
+        index_issues_task,
+        store_issue_items,
+        sync_open_issues_task,
+        reembed_task,
+        cleanup_stale_issues_task,
+    ]
     on_startup = startup
     on_shutdown = shutdown
     keep_result = 3600
     keep_result_failed = 86400
     max_tries = 3
-    job_timeout = 300
+    job_timeout = 900
     cron_jobs = [
         cron(index_issues_task, hour={0, 6, 12, 18}, minute=0),
+        cron(sync_open_issues_task, hour=set(range(1, 24, 2)), minute=15),
+        cron(reembed_task, minute=45),
         cron(cleanup_stale_issues_task, hour=3, minute=30),
     ]
 

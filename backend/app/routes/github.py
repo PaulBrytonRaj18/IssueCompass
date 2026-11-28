@@ -25,7 +25,13 @@ async def analyze_github_profile(
     """
     Fetch GitHub data for a user, build skill fingerprint, store as vector.
     This is the core skill-building endpoint. Rate-limited to 5/min.
+    Only the signed-in user's own GitHub account can be analysed.
     """
+    if username.lower() != (current_user.github_username or "").lower():
+        raise HTTPException(
+            status_code=403,
+            detail="You can only analyse your own GitHub profile.",
+        )
     repos = await github_service.fetch_user_repos(username)
     if not repos:
         raise HTTPException(
@@ -35,10 +41,12 @@ async def analyze_github_profile(
 
     fingerprint = await skill_service.build_skill_fingerprint(repos)
 
-    skill_vector = await skill_service.skill_fingerprint_to_vector(fingerprint)
+    skill_vector, embedding_model = await skill_service.skill_fingerprint_to_vector(fingerprint)
 
     current_user.skill_json = fingerprint
+    # None when the embedding service failed; the worker's re-embed job fills it in.
     current_user.skill_vector = skill_vector
+    current_user.embedding_model = embedding_model
     current_user.skill_last_updated = datetime.now(timezone.utc)
 
     await db.commit()

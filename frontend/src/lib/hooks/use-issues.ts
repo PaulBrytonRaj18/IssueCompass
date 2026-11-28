@@ -83,18 +83,3 @@ export function useSaveIssue() {
     retry: 1,
   });
 }
-
-export function useTriggerIndex() {
-  const queryClient = useQueryClient();
-
-  return useMutation({
-    mutationFn: (languages: string[] | undefined) =>
-      issuesApi.triggerIndex(languages).then((r) => r.data),
-    onSuccess: () => {
-      queryClient.invalidateQueries({
-        queryKey: queryKeys.issues.matches(),
-      });
-    },
-    retry: 0,
-  });
-}

@@ -1,4 +1,4 @@
-from app.services import matching_service, scoring_service
+from app.services import matching_service
 
 
 def test_cosine_similarity_identical():
@@ -24,43 +24,6 @@ def test_cosine_similarity_partial():
     b = [1.0, 0.0]
     result = matching_service.cosine_similarity(a, b)
     assert 0.5 < result < 1.0
-
-
-def test_explain_score_strong():
-    text = scoring_service.explain_score(
-        skill_similarity=1.0,
-        repo_activity=1.0,
-        freshness=1.0,
-        interest_match=1.0,
-        popularity=1.0,
-        matching_skills=["python"],
-    )
-    assert "Strong match" in text
-    assert "python" in text
-
-
-def test_explain_score_good():
-    text = scoring_service.explain_score(
-        skill_similarity=0.7,
-        repo_activity=0.5,
-        freshness=0.5,
-        interest_match=0.5,
-        popularity=0.5,
-        matching_skills=["python"],
-    )
-    assert "Good match" in text
-
-
-def test_explain_score_partial():
-    text = scoring_service.explain_score(
-        skill_similarity=0.2,
-        repo_activity=0.0,
-        freshness=0.1,
-        interest_match=0.0,
-        popularity=0.0,
-        matching_skills=[],
-    )
-    assert "Partial match" in text
 
 
 class TestFingerprintCacheKey:
@@ -121,31 +84,29 @@ class TestConvertRawIssueToMatchDict:
     }
 
     def test_produces_required_keys(self):
-        d = matching_service._convert_raw_issue_to_match_dict(
-            self.RAW_ISSUE, self.RAW_REPO, self.USER_SKILLS, 0.75
-        )
-        required = ["match_score", "_is_live", "is_live_result", "issue", "repository"]
+        d = matching_service._convert_raw_issue_to_match_dict(self.RAW_ISSUE, self.RAW_REPO)
+        required = ["_is_live", "_raw", "is_live_result", "issue", "repository"]
         for key in required:
             assert key in d, f"Missing key: {key}"
 
     def test_is_live_flag_is_true(self):
-        d = matching_service._convert_raw_issue_to_match_dict(
-            self.RAW_ISSUE, self.RAW_REPO, self.USER_SKILLS, 0.75
-        )
+        d = matching_service._convert_raw_issue_to_match_dict(self.RAW_ISSUE, self.RAW_REPO)
         assert d["_is_live"] is True
         assert d["is_live_result"] is True
 
     def test_good_first_issue_flag_set(self):
-        d = matching_service._convert_raw_issue_to_match_dict(
-            self.RAW_ISSUE, self.RAW_REPO, self.USER_SKILLS, 0.75
-        )
+        d = matching_service._convert_raw_issue_to_match_dict(self.RAW_ISSUE, self.RAW_REPO)
         assert d["issue"]["is_good_first_issue"] is True
 
-    def test_matching_skills_contains_overlap(self):
-        d = matching_service._convert_raw_issue_to_match_dict(
-            self.RAW_ISSUE, self.RAW_REPO, self.USER_SKILLS, 0.75
-        )
-        assert "go" in d["matching_skills"] or "cli" in d["matching_skills"]
+    def test_scored_live_match_contains_overlap(self):
+        from unittest.mock import MagicMock
+
+        d = matching_service._convert_raw_issue_to_match_dict(self.RAW_ISSUE, self.RAW_REPO)
+        user = MagicMock(skill_json=self.USER_SKILLS, skill_vector=None, embedding_model=None)
+        matching_service._score_live(d, user)
+        assert "go" in d["matching_skills"]
+        assert 0 < d["match_score"] <= 1
+        assert d["why_matched"].endswith("(live from GitHub)")
 
 
 class TestFindMatchingSkills:
