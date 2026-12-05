@@ -400,7 +400,7 @@ Services: `db` (pgvector/pg16), `redis` (redis:7-alpine), `backend` (FastAPI), `
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for detailed guidelines. All contributions welcome — features, bug fixes, tests, docs.
 
-See the [PRD](PRD.md) for the full product vision and [PRD Gap Analysis](PRD_GAP_ANALYSIS.md) for a detailed feature-by-feature status breakdown.
+See the [PRD](PRD.md) for the full product vision and [PRD Gap Analysis](docs/PRD_GAP_ANALYSIS.md) for a detailed feature-by-feature status breakdown.
 
 ---
 
